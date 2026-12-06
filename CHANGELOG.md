@@ -4,7 +4,9 @@
 > 版本号与 `native/FlickD.Desktop/FlickD.Desktop.csproj` 中的 `Version` / `AssemblyVersion` / `FileVersion` 保持一致。
 > 发布闸门与资产命名规范见 `docs/ARCHITECTURE.md` §6。
 
-## [Unreleased]
+## [2.3.0] - 2026-12-06
+
+> 本版新增自由录制双击与按键序列快捷键，并修复拖入文件夹名字为空。
 
 ### 新增：自由录制按键序列
 
