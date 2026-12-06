@@ -30,6 +30,7 @@ public class HotkeyRetryPolicyTests
     [InlineData(HotkeyRegistrationFailure.Win32, 87, false)]       // ERROR_INVALID_PARAMETER
     [InlineData(HotkeyRegistrationFailure.InvalidHotkey, 0, false)]
     [InlineData(HotkeyRegistrationFailure.Paused, 0, false)]
+    [InlineData(HotkeyRegistrationFailure.HookUnavailable, 0, false)]
     [InlineData(HotkeyRegistrationFailure.None, 0, false)]
     public void IsRetryableFailure_OnlyTransientCausesAreRetryable(
         HotkeyRegistrationFailure failureKind,

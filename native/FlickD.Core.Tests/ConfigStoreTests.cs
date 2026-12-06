@@ -179,6 +179,26 @@ public sealed class ConfigStoreTests : IDisposable
         Assert.Equal(0.68, settings.Opacity, 3);
     }
 
+    [Fact]
+    public void Load_EmptyItemNameIsRepairedFromPath()
+    {
+        var pictures = Path.Combine(_tempDirectory, "图片");
+        Directory.CreateDirectory(pictures);
+        var jsonPath = pictures.Replace("\\", "\\\\");
+        File.WriteAllText(Path.Combine(_tempDirectory, "config.json"), $$"""
+            { "groups": [ { "id": "g1", "name": "分组", "items": [
+                { "id": "i1", "name": "", "path": "{{jsonPath}}\\" },
+                { "id": "i2", "name": "保留", "path": "{{jsonPath}}" }
+            ] } ] }
+            """);
+
+        var config = new ConfigStore("Alt+Space", _tempDirectory).Load();
+
+        var items = Assert.Single(config.Groups).Items;
+        Assert.Equal("图片", items[0].Name);
+        Assert.Equal("保留", items[1].Name);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDirectory)) Directory.Delete(_tempDirectory, true);
