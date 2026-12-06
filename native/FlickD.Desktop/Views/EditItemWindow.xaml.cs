@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using FlickD.Desktop.Services;
 
 
 namespace FlickD.Desktop.Views;
@@ -53,7 +54,7 @@ public partial class EditItemWindow : Window
         PathTextBox.Text = picker.FileName;
         if (string.IsNullOrWhiteSpace(NameTextBox.Text))
         {
-            NameTextBox.Text = Path.GetFileNameWithoutExtension(picker.FileName);
+            NameTextBox.Text = ItemNaming.FromPath(picker.FileName, isDirectory: false);
         }
     }
 

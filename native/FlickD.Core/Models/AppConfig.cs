@@ -70,10 +70,19 @@ public sealed class LauncherItem : INotifyPropertyChanged
     [JsonPropertyName("useCount")]
     public long UseCount { get; set; }
 
+    // 空名字兜底：历史数据或异常路径解析出的空 Name 不能让条目在界面上变成「无字图标」。
     [JsonIgnore]
-    public string DisplayName => Name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
-        ? Name[..^4]
-        : Name.EndsWith(".desktop", StringComparison.OrdinalIgnoreCase) ? Name[..^8] : Name;
+    public string DisplayName
+    {
+        get
+        {
+            var name = string.IsNullOrWhiteSpace(Name) ? "未命名项目" : Name;
+            var display = name.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
+                ? name[..^4]
+                : name.EndsWith(".desktop", StringComparison.OrdinalIgnoreCase) ? name[..^8] : name;
+            return string.IsNullOrWhiteSpace(display) ? "未命名项目" : display;
+        }
+    }
 
     [JsonIgnore]
     public bool IsCommand => Kind == "command";

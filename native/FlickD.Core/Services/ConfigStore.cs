@@ -224,6 +224,28 @@ public sealed class ConfigStore : IConfigStore
         settings.ItemSpacing = Math.Clamp(settings.ItemSpacing, 0, 64);
         settings.RowSpacing = Math.Clamp(settings.RowSpacing, 0, 80);
         settings.ContentPadding = Math.Clamp(settings.ContentPadding, 6, 40);
+
+        // 历史数据修复：旧版本拖入带尾部反斜杠的文件夹时会写入空名字，
+        // 这里按路径补回显示名（Load/Save 都会经过，下一次保存即落盘）。
+        config.Groups ??= [];
+        foreach (var group in config.Groups)
+        {
+            group.Items ??= [];
+            foreach (var item in group.Items)
+            {
+                if (!string.IsNullOrWhiteSpace(item.Name) || string.IsNullOrWhiteSpace(item.Path))
+                {
+                    continue;
+                }
+
+                item.Name = ItemNaming.FromPath(item.Path, Directory.Exists(item.Path));
+                if (string.IsNullOrWhiteSpace(item.Name))
+                {
+                    item.Name = "未命名项目";
+                }
+            }
+        }
+
         return config;
     }
     public void Save(AppConfig config)

@@ -2480,13 +2480,21 @@ public partial class MainWindow : System.Windows.Window
         var addedCount = 0;
         foreach (var sourcePath in paths.Where(path => File.Exists(path) || Directory.Exists(path)))
         {
-            var path = _shortcutService.ResolveTargetPath(sourcePath);
-            if (_viewModel.SelectedGroup.Items.Any(item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase)))
+            var resolvedPath = _shortcutService.ResolveTargetPath(sourcePath);
+            // 资源管理器导航树/面包屑拖出的文件夹路径可能带尾部反斜杠，先归一化再去重与取名。
+            var path = ItemNaming.NormalizePath(resolvedPath);
+            var isDirectory = Directory.Exists(path);
+            if (_viewModel.SelectedGroup.Items.Any(item =>
+                    string.Equals(ItemNaming.NormalizePath(item.Path), path, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
 
-            var item = new LauncherItem { Name = Path.GetFileNameWithoutExtension(path), Path = path };
+            var item = new LauncherItem
+            {
+                Name = ItemNaming.FromPath(path, isDirectory),
+                Path = path,
+            };
             _viewModel.SelectedGroup.Items.Insert(0, item);
             addedCount++;
         }
