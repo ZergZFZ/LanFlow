@@ -13,6 +13,7 @@ using Microsoft.Win32;
 using FlickD.Desktop.Controls;
 using FlickD.Desktop.Diagnostics;
 using FlickD.Desktop.Presentation;
+using FlickD.Desktop.Presentation.Triggers;
 using FlickD.Core.Workspace;
 using FlickD.Desktop.Views;
 using FlickD.Desktop.Models;
@@ -28,8 +29,9 @@ public partial class MainWindow : System.Windows.Window
 
     private readonly MainViewModel _viewModel;
     private readonly LauncherService _launcherService = new();
-    private readonly HotkeyService _hotkeyService = new();
-    private readonly HotkeyService _screenshotHotkeyService = new(hotkeyId: 2);
+    private readonly SequenceTriggerHost _sequenceTriggerHost;
+    private readonly TriggerService _hotkeyService;
+    private readonly TriggerService _screenshotHotkeyService;
     private ScreenshotCropWindow? _cropWindow;
     private readonly StartupService _startupService = new();
     private readonly IIconService _iconService = new ShellIconService();
@@ -84,7 +86,7 @@ public partial class MainWindow : System.Windows.Window
         set => SetValue(IsEditModeProperty, value);
     }
 
-    public string CurrentHotkey => _viewModel.Settings.Hotkey;
+    public string CurrentHotkey => TriggerGestureText.Describe(_viewModel.Settings.Hotkey);
 
     private int _openContextMenus;
     private bool _isContextMenuActivationPending;
@@ -101,6 +103,11 @@ public partial class MainWindow : System.Windows.Window
     {
         ArgumentNullException.ThrowIfNull(configLocation);
         InitializeComponent();
+        _sequenceTriggerHost = new SequenceTriggerHost(
+            new KeyboardHook(),
+            action => Dispatcher.BeginInvoke(DispatcherPriority.Normal, action));
+        _hotkeyService = new TriggerService(hotkeyId: 1, _sequenceTriggerHost, "main");
+        _screenshotHotkeyService = new TriggerService(hotkeyId: 2, _sequenceTriggerHost, "screenshot");
         var configStore = CreateConfigStore(configLocation);
         _viewModel = new MainViewModel(configStore);
         App.WriteDiagnosticLog($"startup:viewmodel-ready;groups={_viewModel.Config.Groups.Count};selected={_viewModel.SelectedGroup?.Id ?? "none"};visible={_viewModel.VisibleItems.Count};warning={configStore.LastLoadWarning ?? "none"}");
@@ -186,7 +193,7 @@ public partial class MainWindow : System.Windows.Window
 
             if (!_screenshotHotkeyService.Register(this, ShowScreenshotCrop, _viewModel.Settings.ScreenshotHotkey))
             {
-                _viewModel.StatusText = $"截图快捷键 {_viewModel.Settings.ScreenshotHotkey} 注册失败";
+                _viewModel.StatusText = $"截图快捷键 {TriggerGestureText.Describe(_viewModel.Settings.ScreenshotHotkey)} 注册失败";
             }
         };
         SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -273,8 +280,8 @@ public partial class MainWindow : System.Windows.Window
 
         _hotkeyFailureNotified = true;
         _viewModel.StatusText = retryable
-            ? $"全局快捷键 {_viewModel.Settings.Hotkey} 注册失败，正在后台自动重试，冲突解除后会自动恢复"
-            : $"全局快捷键 {_viewModel.Settings.Hotkey} 注册失败，请更换组合键";
+            ? $"全局快捷键 {CurrentHotkey} 注册失败，正在后台自动重试，冲突解除后会自动恢复"
+            : $"全局快捷键 {CurrentHotkey} 注册失败，请更换组合键";
         if (Application.Current is App app)
         {
             app.NotifyHotkeyRegistrationFailed();
@@ -290,7 +297,7 @@ public partial class MainWindow : System.Windows.Window
         }
 
         _hotkeyFailureNotified = false;
-        _viewModel.StatusText = $"全局快捷键 {_viewModel.Settings.Hotkey} 已恢复";
+        _viewModel.StatusText = $"全局快捷键 {CurrentHotkey} 已恢复";
         if (Application.Current is App app)
         {
             app.NotifyHotkeyRecovered();
@@ -404,6 +411,7 @@ public partial class MainWindow : System.Windows.Window
         StopHotkeyRetryLoop();
         _hotkeyService.Dispose();
         _screenshotHotkeyService.Dispose();
+        _sequenceTriggerHost.Dispose();
         await _iconService.DisposeAsync();
     }
 
@@ -444,11 +452,11 @@ public partial class MainWindow : System.Windows.Window
         if (_hotkeyService.TryRegister(hotkey))
         {
             StopHotkeyRetryLoop();
-            _viewModel.StatusText = $"全局快捷键 {hotkey} 注册成功";
+            _viewModel.StatusText = $"全局快捷键 {TriggerGestureText.Describe(hotkey)} 注册成功";
             return true;
         }
 
-        _viewModel.StatusText = $"全局快捷键 {hotkey} 注册失败，可能被其他程序占用";
+        _viewModel.StatusText = $"全局快捷键 {TriggerGestureText.Describe(hotkey)} 注册失败，可能被其他程序占用";
         StartHotkeyRetryLoop();
         return false;
     }
@@ -839,9 +847,11 @@ public partial class MainWindow : System.Windows.Window
         SetEditMode(true, "设置中：可同时查看和管理启动项");
         var settingsWindow = new SettingsWindow(session, _iconService.Clear, CreateMaintenanceService()) { Owner = this };
         _settingsWindow = settingsWindow;
+        settingsWindow.RecordingStateChanged += (_, recording) => _sequenceTriggerHost.SetSuspended(recording);
         _settingsPlacement.Apply(settingsWindow, this);
         settingsWindow.Closed += (_, _) =>
         {
+            _sequenceTriggerHost.SetSuspended(false);
             try
             {
                 var closeDecision = settingsWindow.CloseDecision;

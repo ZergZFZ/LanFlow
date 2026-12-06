@@ -13,6 +13,7 @@ using System.Windows.Input;
 using Microsoft.Win32;
 using FlickD.Desktop.Models;
 using FlickD.Desktop.Presentation;
+using FlickD.Desktop.Presentation.Triggers;
 using FlickD.Desktop.Services;
 using FlickD.Desktop.Services.Ocr;
 
@@ -26,9 +27,14 @@ public partial class SettingsWindow : Window
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(33);
     private readonly UpdateService _updateService = new();
     private readonly Dictionary<string, PreviewThrottle<double>> _previewThrottles = [];
+    private readonly HotkeyRecorder _hotkeyRecorder;
+    private readonly HotkeyRecorder _screenshotHotkeyRecorder;
     private bool _isLoading = true;
 
     public UnsavedCloseDecision CloseDecision { get; private set; } = UnsavedCloseDecision.KeepEditing;
+
+    /// <summary>录制快捷键期间为 true：主窗口据此暂停全局序列监听。</summary>
+    public event EventHandler<bool>? RecordingStateChanged;
 
     public SettingsWindow(SettingsPreviewSession session, Action? clearIconCache = null, SettingsMaintenanceService? maintenanceService = null)
     {
@@ -38,6 +44,15 @@ public partial class SettingsWindow : Window
 
         InitializeComponent();
         DataContext = _viewModel;
+
+        _hotkeyRecorder = CreateHotkeyRecorder(HotkeyBox, isScreenshot: false);
+        _screenshotHotkeyRecorder = CreateHotkeyRecorder(ScreenshotHotkeyBox, isScreenshot: true);
+        Closed += (_, _) =>
+        {
+            _hotkeyRecorder.Dispose();
+            _screenshotHotkeyRecorder.Dispose();
+        };
+
         InitializePreviewThrottles();
         LoadControls();
         ShowCategory(_viewModel.SelectedCategory.Id);
@@ -145,8 +160,8 @@ public partial class SettingsWindow : Window
             SystemAnimationRadio.IsChecked = true;
         }
 
-        HotkeyBox.Text = Working.Hotkey;
-        ScreenshotHotkeyBox.Text = Working.ScreenshotHotkey;
+        _hotkeyRecorder.Show(Working.Hotkey);
+        _screenshotHotkeyRecorder.Show(Working.ScreenshotHotkey);
         RunAtStartupCheck.IsChecked = Working.StartWithWindows;
         OcrEnabledCheck.IsChecked = Working.OcrEnabled;
         OcrResultWindowCheck.IsChecked = Working.OcrShowResultWindow;
@@ -838,49 +853,64 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void HotkeyBox_KeyDown(object sender, KeyEventArgs e)
+    private HotkeyRecorder CreateHotkeyRecorder(TextBox box, bool isScreenshot)
     {
-        e.Handled = true;
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
-
-        var modifiers = Keyboard.Modifiers;
-        var parts = new List<string>();
-        if (modifiers.HasFlag(ModifierKeys.Control)) parts.Add("Ctrl");
-        if (modifiers.HasFlag(ModifierKeys.Alt)) parts.Add("Alt");
-        if (modifiers.HasFlag(ModifierKeys.Shift)) parts.Add("Shift");
-        if (modifiers.HasFlag(ModifierKeys.Windows)) parts.Add("Win");
-        var candidate = string.Join('+', parts.Append(key.ToString()));
-        if (!HotkeyService.TryNormalize(candidate, out var normalized)) return;
-
-        _viewModel.Update(settings => settings.Hotkey = normalized);
-        HotkeyBox.Text = normalized;
+        var recorder = new HotkeyRecorder(box);
+        recorder.RecordingStateChanged += (_, recording) =>
+        {
+            if (recording) ShowHotkeyHint(null);
+            RecordingStateChanged?.Invoke(this, recording);
+        };
+        recorder.InvalidInput += (_, message) => ShowHotkeyHint(message);
+        recorder.Recorded += (_, gesture) => CommitHotkeyGesture(gesture, isScreenshot);
+        return recorder;
     }
 
-    private void ScreenshotHotkeyBox_KeyDown(object sender, KeyEventArgs e)
+    private void CommitHotkeyGesture(TriggerGesture gesture, bool isScreenshot)
     {
-        e.Handled = true;
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
-
-        var modifiers = Keyboard.Modifiers;
-        var parts = new List<string>();
-        if (modifiers.HasFlag(ModifierKeys.Control)) parts.Add("Ctrl");
-        if (modifiers.HasFlag(ModifierKeys.Alt)) parts.Add("Alt");
-        if (modifiers.HasFlag(ModifierKeys.Shift)) parts.Add("Shift");
-        if (modifiers.HasFlag(ModifierKeys.Windows)) parts.Add("Win");
-        var candidate = string.Join('+', parts.Append(key.ToString()));
-        if (!HotkeyService.TryNormalize(candidate, out var normalized)) return;
-
-        if (string.Equals(normalized, Working.Hotkey, StringComparison.OrdinalIgnoreCase))
+        var otherTrigger = isScreenshot ? Working.Hotkey : Working.ScreenshotHotkey;
+        if (TriggersEqual(gesture.Storage, otherTrigger))
         {
-            ScreenshotHotkeyBox.Text = Working.ScreenshotHotkey; // 与全局快捷键相同 → 还原不保存
+            ShowHotkeyHint(isScreenshot ? "与全局快捷键相同，已还原。" : "与截图快捷键相同，已还原。");
+            ShowHotkeyValue(isScreenshot);
             return;
         }
 
-        _viewModel.Update(settings => settings.ScreenshotHotkey = normalized);
-        ScreenshotHotkeyBox.Text = normalized;
+        if (isScreenshot)
+        {
+            _viewModel.Update(settings => settings.ScreenshotHotkey = gesture.Storage);
+        }
+        else
+        {
+            _viewModel.Update(settings => settings.Hotkey = gesture.Storage);
+        }
+
+        ShowHotkeyValue(isScreenshot);
+        ShowHotkeyHint(null);
     }
+
+    private void ShowHotkeyValue(bool isScreenshot)
+    {
+        if (isScreenshot)
+        {
+            _screenshotHotkeyRecorder.Show(Working.ScreenshotHotkey);
+        }
+        else
+        {
+            _hotkeyRecorder.Show(Working.Hotkey);
+        }
+    }
+
+    private void ShowHotkeyHint(string? message)
+    {
+        HotkeyHintText.Text = message ?? string.Empty;
+        HotkeyHintText.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private static bool TriggersEqual(string left, string right) =>
+        TriggerGestureParser.TryParse(left, out var a) && TriggerGestureParser.TryParse(right, out var b)
+            ? a.IsSameAs(b)
+            : string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private void ClearIconCache_Click(object sender, RoutedEventArgs e)
     {

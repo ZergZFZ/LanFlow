@@ -15,6 +15,8 @@ public enum HotkeyRegistrationFailure
     SourceNotReady,
     InvalidHotkey,
     Paused,
+    /// <summary>按键序列需要全局键盘监听，安装失败时无法注册；重试无意义。</summary>
+    HookUnavailable,
 }
 
 public sealed class HotkeyService : IDisposable
@@ -63,7 +65,11 @@ public sealed class HotkeyService : IDisposable
     /// </summary>
     public HotkeyRegistrationFailure LastFailureKind => _failureKind;
 
-    public bool Register(Window window, Action onTriggered, string hotkey = "Alt+Space")
+    /// <summary>
+    /// 只准备窗口源与消息钩子，不注册系统热键。供序列触发切回组合键时，
+    /// 让 TryRegister 在没有历史注册的情况下也能直接使用。
+    /// </summary>
+    public bool Attach(Window window)
     {
         // 静默启动（EnsureHandle 且窗口未显示）时 PresentationSource.FromVisual 长期为 null，
         // 但句柄已存在，HwndSource.FromHwnd 可立即取到源；两者互补才能覆盖所有启动路径。
@@ -74,14 +80,6 @@ public sealed class HotkeyService : IDisposable
             _failureKind = HotkeyRegistrationFailure.SourceNotReady;
             return false;
         }
-
-        if (!TryParse(hotkey, out var modifiers, out var virtualKey))
-        {
-            _failureKind = HotkeyRegistrationFailure.InvalidHotkey;
-            return false;
-        }
-
-        _onTriggered = onTriggered;
 
         // 窗口句柄被重建（例如关闭后重新显示）时，旧注册随旧句柄一并销毁，必须重新注册。
         if (!ReferenceEquals(source, _registeredSource))
@@ -99,8 +97,20 @@ public sealed class HotkeyService : IDisposable
         }
 
         _source = source;
-        _modifiers = modifiers;
-        _virtualKey = virtualKey;
+        return true;
+    }
+
+    public bool Register(Window window, Action onTriggered, string hotkey = "Alt+Space")
+    {
+        if (!Attach(window)) return false;
+
+        if (!TryParse(hotkey, out var modifiers, out var virtualKey))
+        {
+            _failureKind = HotkeyRegistrationFailure.InvalidHotkey;
+            return false;
+        }
+
+        _onTriggered = onTriggered;
 
         if (_isPaused)
         {
@@ -109,20 +119,37 @@ public sealed class HotkeyService : IDisposable
         }
 
         // 同一句柄、同一组合键已注册成功时幂等返回，避免重复 RegisterHotKey 触发 1409。
-        if (_isRegistered)
+        if (_isRegistered && modifiers == _modifiers && virtualKey == _virtualKey)
         {
             _failureKind = HotkeyRegistrationFailure.None;
             return true;
         }
 
+        var oldModifiers = _modifiers;
+        var oldVirtualKey = _virtualKey;
+        var hadOldRegistration = _isRegistered;
+        if (hadOldRegistration) UnregisterHotKey(_source!.Handle, _hotkeyId);
+
         _failureKind = HotkeyRegistrationFailure.Win32;
-        _isRegistered = TryRegisterHotKey(source.Handle, _hotkeyId, modifiers, virtualKey);
+        if (TryRegisterHotKey(_source!.Handle, _hotkeyId, modifiers, virtualKey))
+        {
+            _modifiers = modifiers;
+            _virtualKey = virtualKey;
+            _isRegistered = true;
+            _failureKind = HotkeyRegistrationFailure.None;
+            return true;
+        }
+
+        // 注册失败时尽量恢复旧组合键，避免“改键失败后连旧键也失效”。
+        _isRegistered = hadOldRegistration && TryRegisterHotKey(_source!.Handle, _hotkeyId, oldModifiers, oldVirtualKey);
+        _modifiers = oldModifiers;
+        _virtualKey = oldVirtualKey;
         if (_isRegistered)
         {
             _failureKind = HotkeyRegistrationFailure.None;
         }
 
-        return _isRegistered;
+        return false;
     }
 
     public bool TryRegister(string hotkey)
@@ -160,6 +187,20 @@ public sealed class HotkeyService : IDisposable
 
     public bool IsEnabled => _isRegistered;
 
+    /// <summary>
+    /// 只注销系统热键、保留窗口源与钩子，供切换到按键序列时使用；
+    /// 与 SetEnabled(false) 不同，不会把实例标记为“用户暂停”。
+    /// </summary>
+    public void ReleaseRegistration()
+    {
+        if (_source is not null && _isRegistered)
+        {
+            TryUnregisterHotKey(_source.Handle, _hotkeyId);
+        }
+
+        _isRegistered = false;
+    }
+
     // 暂停/恢复全局快捷键：暂停时不影响窗口与托盘其他功能。
     public bool SetEnabled(bool enabled)
     {
@@ -194,20 +235,6 @@ public sealed class HotkeyService : IDisposable
         }
 
         _isRegistered = false;
-        return true;
-    }
-
-    public static bool TryNormalize(string value, out string normalized)
-    {
-        normalized = string.Empty;
-        if (!TryParse(value, out var modifiers, out var virtualKey)) return false;
-        var tokens = new List<string>();
-        if ((modifiers & ModControl) != 0) tokens.Add("Ctrl");
-        if ((modifiers & ModAlt) != 0) tokens.Add("Alt");
-        if ((modifiers & ModShift) != 0) tokens.Add("Shift");
-        if ((modifiers & ModWin) != 0) tokens.Add("Win");
-        tokens.Add(KeyInterop.KeyFromVirtualKey((int)virtualKey).ToString().Replace("Oem", string.Empty));
-        normalized = string.Join('+', tokens);
         return true;
     }
 
