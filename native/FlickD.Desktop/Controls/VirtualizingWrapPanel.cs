@@ -89,6 +89,32 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
     public IReadOnlyList<int> RealizedIndices => _realizedIndices;
 
+    // 诊断用：容器数、生成器映射、当前视口范围，便于在测试里定位回收错位。
+    public string DescribeLayout()
+    {
+        var builder = new System.Text.StringBuilder();
+        builder.Append("children=").Append(InternalChildren.Count);
+        builder.Append(" mapped=[");
+        IItemContainerGenerator? generator = ItemContainerGenerator;
+        if (generator is not null)
+        {
+            for (int i = 0; i < InternalChildren.Count; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(' ');
+                }
+
+                builder.Append(generator is ItemContainerGenerator concrete
+                    ? concrete.IndexFromContainer(InternalChildren[i])
+                    : -2);
+            }
+        }
+
+        builder.Append("] range=").Append(RealizedRange.FirstIndex).Append("..").Append(RealizedRange.LastIndex);
+        return builder.ToString();
+    }
+
     public event EventHandler<ViewportRange>? ViewportChanged;
 
     public bool CanHorizontallyScroll { get; set; }
@@ -175,7 +201,7 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
         for (int childIndex = 0; childIndex < InternalChildren.Count; childIndex++)
         {
-            int itemIndex = generator.IndexFromGeneratorPosition(new GeneratorPosition(childIndex, 0));
+            int itemIndex = ItemIndexOf(generator, InternalChildren[childIndex]);
             if (itemIndex < 0)
             {
                 continue;
@@ -282,20 +308,30 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     {
         for (int childIndex = InternalChildren.Count - 1; childIndex >= 0; childIndex--)
         {
-            int itemIndex = generator.IndexFromGeneratorPosition(new GeneratorPosition(childIndex, 0));
+            UIElement child = InternalChildren[childIndex];
+            int itemIndex = ItemIndexOf(generator, child);
             if (range.Contains(itemIndex))
             {
                 continue;
             }
 
-            var position = new GeneratorPosition(childIndex, 0);
-            if (generator is IRecyclingItemContainerGenerator recyclingGenerator)
+            // 回收位置必须由条目下标反推：视觉下标与生成器的「已实现列表」下标
+            // 并不等价，用 GeneratorPosition(childIndex, 0) 会在出现空洞后错位，
+            // 把不该回收的条目回收掉（进而整行消失）。
+            if (itemIndex >= 0)
             {
-                recyclingGenerator.Recycle(position, 1);
-            }
-            else
-            {
-                generator.Remove(position, 1);
+                GeneratorPosition position = generator.GeneratorPositionFromIndex(itemIndex);
+                if (position.Offset == 0)
+                {
+                    if (generator is IRecyclingItemContainerGenerator recyclingGenerator)
+                    {
+                        recyclingGenerator.Recycle(position, 1);
+                    }
+                    else
+                    {
+                        generator.Remove(position, 1);
+                    }
+                }
             }
 
             RemoveInternalChildRange(childIndex, 1);
@@ -310,44 +346,64 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         }
 
         GeneratorPosition startPosition = generator.GeneratorPositionFromIndex(range.FirstIndex);
-        int childIndex = startPosition.Offset == 0
-            ? startPosition.Index
-            : startPosition.Index + 1;
-
         using IDisposable generation = generator.StartAt(
             startPosition,
             GeneratorDirection.Forward,
             allowStartAtRealizedItem: true);
 
-        for (int itemIndex = range.FirstIndex; itemIndex <= range.LastIndex; itemIndex++, childIndex++)
+        for (int itemIndex = range.FirstIndex; itemIndex <= range.LastIndex; itemIndex++)
         {
             if (generator.GenerateNext(out bool newlyRealized) is not UIElement child)
             {
                 continue;
             }
 
-            if (newlyRealized)
+            // newlyRealized 不可靠：回收生成器会把「已实现」映射留在内部，即使
+            // 容器从未挂到本面板上（parented=false）。只信视觉树，缺谁补谁，
+            // 否则该行永远不显示，并且每滚一次继续蚕食。
+            if (!newlyRealized && ReferenceEquals(VisualTreeHelper.GetParent(child), this))
             {
-                if (childIndex >= InternalChildren.Count)
-                {
-                    AddInternalChild(child);
-                }
-                else
-                {
-                    InsertInternalChild(childIndex, child);
-                }
-
-                generator.PrepareItemContainer(child);
+                continue;
             }
+
+            int insertAt = FindInsertIndex(generator, itemIndex);
+            if (insertAt >= InternalChildren.Count)
+            {
+                AddInternalChild(child);
+            }
+            else
+            {
+                InsertInternalChild(insertAt, child);
+            }
+
+            generator.PrepareItemContainer(child);
         }
     }
+
+    /// <summary>按条目下标找到正确的插入位置，保持子元素顺序与条目顺序一致。</summary>
+    private int FindInsertIndex(IItemContainerGenerator generator, int itemIndex)
+    {
+        for (int i = 0; i < InternalChildren.Count; i++)
+        {
+            int existing = ItemIndexOf(generator, InternalChildren[i]);
+            if (existing > itemIndex)
+            {
+                return i;
+            }
+        }
+
+        return InternalChildren.Count;
+    }
+
+    private static int ItemIndexOf(IItemContainerGenerator generator, UIElement child) =>
+        generator is ItemContainerGenerator concrete ? concrete.IndexFromContainer(child) : -1;
 
     private void RebuildRealizedIndices(IItemContainerGenerator generator)
     {
         _realizedIndices.Clear();
         for (int childIndex = 0; childIndex < InternalChildren.Count; childIndex++)
         {
-            int itemIndex = generator.IndexFromGeneratorPosition(new GeneratorPosition(childIndex, 0));
+            int itemIndex = ItemIndexOf(generator, InternalChildren[childIndex]);
             if (itemIndex >= 0)
             {
                 _realizedIndices.Add(itemIndex);
@@ -363,17 +419,30 @@ public sealed class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             return;
         }
 
-        var position = new GeneratorPosition(0, 0);
-        if (generator is IRecyclingItemContainerGenerator recyclingGenerator)
+        // 逐个按条目下标回收：生成器的已实现列表可能存在空洞，
+        // 用「从 0 开始回收 N 个」会把别的条目一起带走。
+        for (int childIndex = InternalChildren.Count - 1; childIndex >= 0; childIndex--)
         {
-            recyclingGenerator.Recycle(position, InternalChildren.Count);
-        }
-        else
-        {
-            generator.Remove(position, InternalChildren.Count);
+            int itemIndex = ItemIndexOf(generator, InternalChildren[childIndex]);
+            if (itemIndex >= 0)
+            {
+                GeneratorPosition position = generator.GeneratorPositionFromIndex(itemIndex);
+                if (position.Offset == 0)
+                {
+                    if (generator is IRecyclingItemContainerGenerator recyclingGenerator)
+                    {
+                        recyclingGenerator.Recycle(position, 1);
+                    }
+                    else
+                    {
+                        generator.Remove(position, 1);
+                    }
+                }
+            }
+
+            RemoveInternalChildRange(childIndex, 1);
         }
 
-        RemoveInternalChildRange(0, InternalChildren.Count);
         _realizedIndices.Clear();
     }
 

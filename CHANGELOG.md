@@ -6,7 +6,7 @@
 
 ## [2.4.0] - 2026-12-09
 
-> 本版重做主页面与皮肤系统：修掉搜索框焦点态的巨型椭圆、彻底清除残留的选中高亮、内置皮肤改为两深两浅四套预设，并重绘应用图标、把设置页分类从 9 类收敛到 6 类。
+> 本版重做主页面与皮肤系统：修掉搜索框焦点态的巨型椭圆、彻底清除残留的选中高亮、修掉磁贴区滚动时逐行消失，内置皮肤改为两深两浅四套预设，并重绘应用图标、把设置页分类从 9 类收敛到 6 类。
 
 ### 重做：主页面
 
@@ -22,6 +22,13 @@
 - 启动后清掉列表选中项与磁贴焦点；面板重新弹出时不再残留上一个打开应用的强调色描边。此前由三处叠加造成：`RestoreViewState` 无条件把焦点交给磁贴容器、`IsSelected` 触发器画强调色边框、启动流程未清 `_lastSelectedItemId`。
 - 选中态改为只提亮底色，不再画强调色描边。`LauncherItemContainerStyle` 的 `IsKeyboardFocusWithin` 触发器一并移除——基样式上的触发器会通过 `TemplateBinding` 漏到派生模板上，只删派生样式里的那段并不生效。
 - 焦点归还增加条件：只有焦点本来就在列表内时才还回去，否则搜索框会在面板弹出后被抢走焦点。
+
+### 修复：磁贴区滚动时逐行消失
+
+- 搜索出多条结果后，每滚动一次滚轮就少一行，滚到底整片内容消失（两台机器 100% 复现）。根因在 `VirtualizingWrapPanel` 把「视觉子元素下标」当成「生成器已实现列表下标」用：移除越界容器时用 `GeneratorPosition(childIndex, 0)` 定位条目，回收后列表出现空洞即错位，误回收本应保留的行。
+- 回收器（`VirtualizationMode=Recycling`）回收后仍保留部分 item→container 映射，`GenerateNext` 对这些条目返回 `newlyRealized=false`；面板只在 `newlyRealized` 为真时挂载容器，于是「生成器认为已实现、视觉树上却没有」的容器永远不显示，每滚一次再丢一批。
+- 现在条目下标一律用 `ItemContainerGenerator.IndexFromContainer(容器)` 直接问容器；回收位置由 `GeneratorPositionFromIndex(itemIndex)` 反推，且仅在该条目确实已实现时回收；实现容器时不再只信 `newlyRealized`，只要没挂在本面板上就补挂并按条目下标找插入位。`RemoveAllChildren` 改为逐个按条目下标回收。
+- 新增 `native/FlickD.Desktop.Tests/VirtualizingWrapPanelTests.cs`（2 例）：连续滚轮后视口高度、可见行数、已实现条目数不得下降；滚到底后末项仍在、滚回顶部后首项仍在。
 
 ### 重做：皮肤预设
 
@@ -42,7 +49,7 @@
 
 ### 工程
 
-- `dotnet build -c Release` 0 错 0 警；Core 190 / Desktop 125 用例全绿。测试随预设改名同步更新，并新增「预设 Id 顺序」「深空材质为 acrylic 且不透明度 0.82」两组断言。
+- `dotnet build -c Release` 0 错 0 警；Core 190 / Desktop 127 用例全绿。测试随预设改名同步更新，并新增「预设 Id 顺序」「深空材质为 acrylic 且不透明度 0.82」「滚轮滚动后已实现条目数不下降」三组断言。
 
 ## [2.3.0] - 2026-12-06
 
