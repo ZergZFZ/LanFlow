@@ -3,9 +3,11 @@
     <SolidColorBrush x:Key="WindowBackgroundBrush" Color="{StaticResource Color.Neutral.050}" />
     <SolidColorBrush x:Key="SurfaceBrush" Color="{StaticResource Color.Neutral.000}" />
     <SolidColorBrush x:Key="ItemHoverBrush" Color="{StaticResource Color.Neutral.050}" />
-    <SolidColorBrush x:Key="ItemSelectedBrush" Color="#245B67D6" />
+    <SolidColorBrush x:Key="ItemSelectedBrush" Color="#297C3AED" />
     <SolidColorBrush x:Key="PrimaryTextBrush" Color="{StaticResource Color.Neutral.900}" />
     <SolidColorBrush x:Key="SecondaryTextBrush" Color="{StaticResource Color.Neutral.700}" />
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#FF71717A" />
+    <SolidColorBrush x:Key="TextDisabledBrush" Color="#FFA1A1AA" />
     <SolidColorBrush x:Key="FocusBorderBrush" Color="{StaticResource Color.Accent.500}" />
     <SolidColorBrush x:Key="GroupTabSelectedBrush" Color="{StaticResource Color.Accent.500}" />
     <SolidColorBrush x:Key="WindowBorderBrush" Color="{StaticResource Color.Neutral.100}" />
@@ -22,6 +24,18 @@
     <SolidColorBrush x:Key="PrimaryOnAccentTextBrush" Color="{StaticResource Color.Neutral.000}" />
     <Color x:Key="ShadowColor">#FF000000</Color>
 
+    <!-- Tools3000 语义层：卡片 / 凹陷 / 悬浮 / 细线 / 阴影 / 高光。运行期由 ThemeResourceUpdater 覆盖。 -->
+    <SolidColorBrush x:Key="CardBrush" Color="{StaticResource Color.Neutral.000}" />
+    <SolidColorBrush x:Key="WellBrush" Color="{StaticResource Color.Neutral.100}" />
+    <SolidColorBrush x:Key="ElevatedBrush" Color="{StaticResource Color.Neutral.000}" />
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#1318181B" />
+    <SolidColorBrush x:Key="HairlineBrush" Color="#1218181B" />
+    <SolidColorBrush x:Key="ShadowBrush" Color="#1A000000" />
+    <SolidColorBrush x:Key="SheenBrush" Color="#0AFFFFFF" />
+
+    <!-- 滑块未填充轨道：深色下取 Surface 向文字色提亮 22%，浅色下自然变深，运行期由 ThemeResourceUpdater 覆盖。 -->
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#4D4D4D" />
+
     <!-- Compatibility aliases retained until every existing view is migrated. -->
     <SolidColorBrush x:Key="WindowBackground" Color="{StaticResource Color.Neutral.050}" />
     <SolidColorBrush x:Key="PanelBackground" Color="{StaticResource Color.Neutral.000}" />
@@ -30,7 +44,8 @@
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource Color.Neutral.900}" />
     <SolidColorBrush x:Key="TextSecondaryBrush" Color="{StaticResource Color.Neutral.700}" />
     <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource Color.Accent.500}" />
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="#FF4C57C3" />
-    <SolidColorBrush x:Key="AccentSoftBrush" Color="#FFE9E8FF" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#FF8B5CF6" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#297C3AED" />
+    <SolidColorBrush x:Key="AccentGlowBrush" Color="#597C3AED" />
     <SolidColorBrush x:Key="ImportDividerBrush" Color="{StaticResource Color.Neutral.100}" />
 </ResourceDictionary>

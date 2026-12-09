@@ -940,7 +940,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        var skinId = isLight ? ThemePresets.FluentLightId : ThemePresets.FluentDarkId;
+        var skinId = isLight ? ThemePresets.PaperId : ThemePresets.GraphiteId;
         var skin = SkinApplier.Resolve(skinId, settings.CustomThemes);
         if (skin is null
             || string.Equals(settings.ThemeProfileId, SkinApplier.ResolveSkinId(skin), StringComparison.Ordinal))
@@ -1171,6 +1171,14 @@ public partial class MainWindow : System.Windows.Window
 
         string? focusId = snapshot?.FocusedItemId;
         if (focusId is null)
+        {
+            return;
+        }
+
+        // 只有「焦点本来就在列表里」时才把焦点还给磁贴。
+        // 之前无条件 Focus() 会抢走搜索框的焦点，导致面板一弹出就有一个磁贴亮着强调色边框——
+        // 看起来像「上一个打开的应用」被选中且关不掉。启动器弹出时焦点应该永远在搜索框。
+        if (!ItemList.IsKeyboardFocusWithin)
         {
             return;
         }
@@ -1676,6 +1684,9 @@ public partial class MainWindow : System.Windows.Window
         var isSearching = !string.IsNullOrWhiteSpace(_viewModel.SearchText);
         EmptyGroupHint.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
         EmptySearchHint.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
+        EmptyTitle.Text = isSearching ? "没有匹配的项目" : "这个分组还是空的";
+        // E721 = 搜索，E838 = 文件夹（E8B7 是「页」，实测不是文件夹）。空分组给「往里放东西」的暗示，搜索无结果给「再找找」的暗示。
+        EmptyIcon.Text = isSearching ? "\uE721" : "\uE838";
     }
 
     private async Task LoadVisibleIconsAsync(ViewportRange? requestedRange = null)
@@ -1917,6 +1928,10 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
+        // 启动后立刻清掉选中与焦点：面板下次弹出时不该有任何一个磁贴还亮着。
+        // 选中态是给键盘导航用的临时光标，不是「最近打开」标记。
+        ClearItemSelection();
+
         // 先隐藏面板，避免 ShellExecute 阻塞期间界面卡顿。
         if (!_isEditMode)
         {
@@ -1935,6 +1950,21 @@ public partial class MainWindow : System.Windows.Window
         {
             _viewModel.StatusText = "无法启动项目";
             MessageBox.Show(exception.Message, "启动失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // 清掉列表选中态与磁贴上的键盘焦点。
+    // 两者都会让磁贴亮起强调色描边，面板重新弹出时残留这一层会被误读成「这个应用正在运行」。
+    private void ClearItemSelection()
+    {
+        _lastSelectedItemId = null;
+        ItemList.SelectedItem = null;
+
+        // 焦点还留在某个磁贴里就把它收到列表本身：列表有焦点但没有 item 有焦点时不会画任何描边，
+        // 方向键导航依然可用（从第 0 项重新开始）。
+        if (Keyboard.FocusedElement is DependencyObject focused && FindAncestor<ListBoxItem>(focused) is not null)
+        {
+            ItemList.Focus();
         }
     }
 

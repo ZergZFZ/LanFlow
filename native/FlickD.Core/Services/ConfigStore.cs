@@ -177,8 +177,8 @@ public sealed class ConfigStore : IConfigStore
             settings.ThemeProfileId = legacyCustom is not null
                 ? SkinApplier.ResolveSkinId(legacyCustom)
                 : settings.Theme == "light"
-                    ? ThemePresets.FluentLightId
-                    : ThemePresets.FluentDarkId;
+                    ? ThemePresets.PaperId
+                    : ThemePresets.GraphiteId;
         }
 
             settings.LayoutMode = settings.LayoutMode switch

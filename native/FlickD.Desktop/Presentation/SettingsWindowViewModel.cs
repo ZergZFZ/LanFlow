@@ -133,13 +133,19 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(CurrentOpacity));
     }
 
+    // 分类：6 类，按「视觉 → 布局 → 分组 → 交互 → 扩展 → 关于」排列。
+    // 其中「外观」「交互」「关于」各由两个面板拼接（见 SettingsWindow.ShowCategory）：
+    // 透明度并入外观（同属视觉），快捷键并入交互（同属操作习惯），缓存与性能并入关于（低频只读）。
     private static IReadOnlyList<SettingsCategory> CreateCategories() =>
     [
         new(
             "appearance",
             "外观与主题",
-            "主题预设与自定义颜色",
-            ["theme", "themeProfile", "themeColors", "customThemes"]),
+            "皮肤、强调色与透明材质",
+            [
+                "theme", "themeProfile", "themeColors", "customThemes",
+                "opacity", "transparencyMode", "layeredOpacity", "wholeWindowOpacity",
+            ]),
         new(
             "layout",
             "布局与项目",
@@ -155,34 +161,19 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
             "位置、切换方式与标签尺寸",
             ["groupLayout", "groupSwitchMode", "groupLabelSize", "groupLabelFontSize", "groupNavigationWidth"]),
         new(
-            "transparency",
-            "透明度与材质",
-            "分层或整窗透明效果",
-            ["opacity", "transparencyMode", "layeredOpacity", "wholeWindowOpacity"]),
-        new(
             "interaction",
-            "交互与动画",
-            "打开方式与动画偏好",
-            ["animationMode", "openItemsOnSingleClick"]),
-        new(
-            "startup",
-            "启动与快捷键",
-            "全局热键与登录启动",
-            ["hotkey", "startWithWindows"]),
+            "交互",
+            "打开方式、动画与快捷键",
+            ["animationMode", "openItemsOnSingleClick", "hotkey", "startWithWindows"]),
         new(
             "extensions",
             "扩展与 OCR",
             "本地离线取字组件",
             []),
         new(
-            "performance",
-            "性能与缓存",
-            "图标缓存与性能说明",
-            []),
-        new(
             "about",
             "关于",
-            "版本、更新与开源信息",
+            "版本、缓存与开源信息",
             []),
     ];
 

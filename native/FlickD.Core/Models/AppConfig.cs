@@ -262,24 +262,43 @@ public sealed class ThemeProfile
 
 public sealed class ThemeColors
 {
-    [JsonPropertyName("panel")] public string Panel { get; set; } = "#171B28";
-    [JsonPropertyName("panelBorder")] public string PanelBorder { get; set; } = "#343B50";
-    [JsonPropertyName("surface")] public string Surface { get; set; } = "#22283A";
-    [JsonPropertyName("surfaceBorder")] public string SurfaceBorder { get; set; } = "#38425B";
-    [JsonPropertyName("footer")] public string Footer { get; set; } = "#1D2231";
-    [JsonPropertyName("textPrimary")] public string TextPrimary { get; set; } = "#F5F7FC";
-    [JsonPropertyName("textSecondary")] public string TextSecondary { get; set; } = "#ADB5C7";
-    [JsonPropertyName("accent")] public string Accent { get; set; } = "#35405E";
-    [JsonPropertyName("hover")] public string Hover { get; set; } = "#2B3247";
-    [JsonPropertyName("iconSurface")] public string IconSurface { get; set; } = "#2A3040";
+    [JsonPropertyName("panel")] public string Panel { get; set; } = "#111216";
+    [JsonPropertyName("panelBorder")] public string PanelBorder { get; set; } = "#10FFFFFF";
+    [JsonPropertyName("surface")] public string Surface { get; set; } = "#17191F";
+    [JsonPropertyName("surfaceBorder")] public string SurfaceBorder { get; set; } = "#12FFFFFF";
+    [JsonPropertyName("footer")] public string Footer { get; set; } = "#0B0C0F";
+    [JsonPropertyName("textPrimary")] public string TextPrimary { get; set; } = "#F4F4F6";
+    [JsonPropertyName("textSecondary")] public string TextSecondary { get; set; } = "#A8ACB8";
+    [JsonPropertyName("accent")] public string Accent { get; set; } = "#8B5CF6";
+    [JsonPropertyName("hover")] public string Hover { get; set; } = "#1E212A";
+    [JsonPropertyName("iconSurface")] public string IconSurface { get; set; } = "#1C1E26";
 
-    public static ThemeColors Dark() => new();
+    // 语义扩展层：默认留空，由 ThemeResourceUpdater 从基础色派生，兼容缺少这些字段的旧配置。
+    [JsonPropertyName("card")] public string Card { get; set; } = "";
+    [JsonPropertyName("well")] public string Well { get; set; } = "";
+    [JsonPropertyName("elevated")] public string Elevated { get; set; } = "";
+    [JsonPropertyName("cardBorder")] public string CardBorder { get; set; } = "";
+    [JsonPropertyName("hairline")] public string Hairline { get; set; } = "";
+    [JsonPropertyName("textTertiary")] public string TextTertiary { get; set; } = "";
+    [JsonPropertyName("textDisabled")] public string TextDisabled { get; set; } = "";
+    [JsonPropertyName("shadow")] public string Shadow { get; set; } = "";
+    [JsonPropertyName("sheen")] public string Sheen { get; set; } = "";
+
+    public static ThemeColors Dark() => new()
+    {
+        Card = "#17191F", Well = "#0B0C0F", Elevated = "#1C1E26", CardBorder = "#12FFFFFF",
+        Hairline = "#10FFFFFF", TextTertiary = "#787D8C", TextDisabled = "#4E5361",
+        Shadow = "#75000000", Sheen = "#0FFFFFFF",
+    };
 
     public static ThemeColors Light() => new()
     {
-        Panel = "#F6F7FB", PanelBorder = "#CCD2E0", Surface = "#FFFFFF", SurfaceBorder = "#D7DCE8",
-        Footer = "#EEF1F7", TextPrimary = "#1E2533", TextSecondary = "#59657A", Accent = "#DCE7FA",
-        Hover = "#E9EDF5", IconSurface = "#E2E6ED",
+        Panel = "#FAFAFA", PanelBorder = "#1218181B", Surface = "#FFFFFF", SurfaceBorder = "#1318181B",
+        Footer = "#F2F3F5", TextPrimary = "#18181B", TextSecondary = "#52525B", Accent = "#7C3AED",
+        Hover = "#F4F4F5", IconSurface = "#F2F3F5",
+        Card = "#FFFFFF", Well = "#F2F3F5", Elevated = "#FFFFFF", CardBorder = "#1318181B",
+        Hairline = "#1218181B", TextTertiary = "#71717A", TextDisabled = "#A1A1AA",
+        Shadow = "#1A18181B", Sheen = "#0AFFFFFF",
     };
 
     public ThemeColors Clone() => new()
@@ -287,5 +306,8 @@ public sealed class ThemeColors
         Panel = Panel, PanelBorder = PanelBorder, Surface = Surface, SurfaceBorder = SurfaceBorder,
         Footer = Footer, TextPrimary = TextPrimary, TextSecondary = TextSecondary,
         Accent = Accent, Hover = Hover, IconSurface = IconSurface,
+        Card = Card, Well = Well, Elevated = Elevated, CardBorder = CardBorder,
+        Hairline = Hairline, TextTertiary = TextTertiary, TextDisabled = TextDisabled,
+        Shadow = Shadow, Sheen = Sheen,
     };
 }

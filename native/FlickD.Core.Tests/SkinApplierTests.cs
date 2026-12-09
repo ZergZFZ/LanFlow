@@ -8,8 +8,8 @@ public sealed class SkinApplierTests
     [Fact]
     public void Resolve_MatchesBuiltInPresetById()
     {
-        Assert.Same(ThemePresets.Glass, SkinApplier.Resolve(ThemePresets.GlassId, []));
-        Assert.Same(ThemePresets.FluentLight, SkinApplier.Resolve(ThemePresets.FluentLightId, []));
+        Assert.Same(ThemePresets.DeepSpace, SkinApplier.Resolve(ThemePresets.DeepSpaceId, []));
+        Assert.Same(ThemePresets.Paper, SkinApplier.Resolve(ThemePresets.PaperId, []));
     }
 
     [Fact]
@@ -29,21 +29,21 @@ public sealed class SkinApplierTests
     public void Apply_WritesColorsCloneIdentityAndMaterial()
     {
         var settings = new Settings();
-        var skin = ThemePresets.Glass;
+        var skin = ThemePresets.DeepSpace;
 
         SkinApplier.Apply(settings, skin);
 
         Assert.Equal(skin.Name, settings.ThemeProfile);
-        Assert.Equal(ThemePresets.GlassId, settings.ThemeProfileId);
+        Assert.Equal(ThemePresets.DeepSpaceId, settings.ThemeProfileId);
         Assert.Equal("dark", settings.Theme);
         Assert.Equal(SettingsOptionValues.TransparencyAcrylic, settings.TransparencyMode);
-        Assert.Equal(0.68, settings.LayeredOpacity, 3);
-        Assert.Equal(0.68, settings.Opacity, 3);
+        Assert.Equal(0.82, settings.LayeredOpacity, 3);
+        Assert.Equal(0.82, settings.Opacity, 3);
         // 配色必须是克隆：后续改色不得反向污染皮肤源
         Assert.NotSame(skin.Colors, settings.ThemeColors);
         Assert.Equal(skin.Colors.Accent, settings.ThemeColors.Accent);
         settings.ThemeColors.Accent = "#123456";
-        Assert.Equal("#8A94FF", skin.Colors.Accent);
+        Assert.Equal("#818CF8", skin.Colors.Accent);
     }
 
     [Fact]

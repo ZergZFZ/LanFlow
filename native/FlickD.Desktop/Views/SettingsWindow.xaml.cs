@@ -188,6 +188,7 @@ public partial class SettingsWindow : Window
         HoverColorBox.Text = colors.Hover;
         IconSurfaceColorBox.Text = colors.IconSurface;
         RefreshColorPickerButtons();
+        RefreshAccentSwatches();
     }
 
     private void CategoryList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -216,19 +217,18 @@ public partial class SettingsWindow : Window
         };
         foreach (var panel in panels) panel.Visibility = Visibility.Collapsed;
 
-        var selectedPanel = categoryId switch
+        // 一个分类可以由多个面板纵向拼接（容器是 StackPanel）：
+        // 透明度归外观、快捷键归交互、缓存与性能归关于。
+        var selectedPanels = categoryId switch
         {
-            "layout" => LayoutPanel,
-            "groups" => GroupsPanel,
-            "transparency" => TransparencyPanel,
-            "interaction" => InteractionPanel,
-            "startup" => StartupPanel,
-            "extensions" => OcrPanel,
-            "performance" => PerformancePanel,
-            "about" => AboutPanel,
-            _ => AppearancePanel,
+            "layout" => new[] { LayoutPanel },
+            "groups" => new[] { GroupsPanel },
+            "interaction" => new[] { InteractionPanel, StartupPanel },
+            "extensions" => new[] { OcrPanel },
+            "about" => new[] { AboutPanel, PerformancePanel },
+            _ => new[] { AppearancePanel, TransparencyPanel },
         };
-        selectedPanel.Visibility = Visibility.Visible;
+        foreach (var panel in selectedPanels) panel.Visibility = Visibility.Visible;
         CategoryContentScrollViewer?.ScrollToTop();
     }
 
@@ -249,6 +249,7 @@ public partial class SettingsWindow : Window
         });
         RefreshSkinHint();
         RefreshColorPickerButtons();
+        RefreshAccentSwatches();
     }
 
     private static void SetThemeColor(ThemeColors colors, string controlName, string value)
@@ -291,6 +292,44 @@ public partial class SettingsWindow : Window
             {
                 swatch.ClearValue(Border.BackgroundProperty);
             }
+        }
+    }
+
+    // ---------- 强调色 ----------
+
+    private void AccentSwatch_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isLoading || sender is not Button { Tag: string id }) return;
+        var accent = ThemeAccents.Resolve(id);
+        if (accent is null) return;
+
+        // 走现有改色链路：写入 ThemeColors.Accent，由主题刷新统一派生 hover/软色/发光色。
+        var isLight = string.Equals(SkinApplier.DeriveTheme(Working.ThemeColors), "light", StringComparison.Ordinal);
+        AccentColorBox.Text = isLight ? accent.LightPrimary : accent.DarkPrimary;
+        e.Handled = true;
+    }
+
+    private void RefreshAccentSwatches()
+    {
+        if (AccentSwatchPanel is null) return;
+
+        var isLight = string.Equals(SkinApplier.DeriveTheme(Working.ThemeColors), "light", StringComparison.Ordinal);
+        var matched = ThemeAccents.Match(Working.ThemeColors.Accent);
+        var selectedBrush = TryFindResource("PrimaryTextBrush") as Brush ?? Brushes.White;
+        var normalBrush = TryFindResource("WindowBorderBrush") as Brush ?? Brushes.Gray;
+
+        foreach (var child in AccentSwatchPanel.Children)
+        {
+            if (child is not Button { Tag: string id } button) continue;
+            var accent = ThemeAccents.Resolve(id);
+            if (accent is null) continue;
+
+            var selected = ReferenceEquals(accent, matched);
+            var primary = (Color)ColorConverter.ConvertFromString(isLight ? accent.LightPrimary : accent.DarkPrimary);
+            button.Background = new SolidColorBrush(primary);
+            button.BorderThickness = new Thickness(selected ? 2 : 1);
+            button.BorderBrush = selected ? selectedBrush : normalBrush;
+            button.Opacity = selected || matched is null ? 1.0 : 0.72;
         }
     }
 
@@ -375,7 +414,7 @@ public partial class SettingsWindow : Window
             // 删除的是当前皮肤时回落到内置深色皮肤。
             if (string.Equals(settings.ThemeProfileId, card.SkinId, StringComparison.Ordinal))
             {
-                SkinApplier.Apply(settings, ThemePresets.FluentDark);
+                SkinApplier.Apply(settings, ThemePresets.Graphite);
             }
         });
         RunWhileLoading(() =>
@@ -484,6 +523,11 @@ public partial class SettingsWindow : Window
         public System.Windows.Media.SolidColorBrush TextPrimaryBrush => ToBrush(Colors.TextPrimary);
         public System.Windows.Media.SolidColorBrush HoverBrush => ToBrush(Colors.Hover);
 
+        // 色条用的是「底 / 强调 / 正文 / 次级文字」四个角色：
+        // Surface 和 Panel 太接近、Hover 和 Panel 也太接近，一排五个色块看不出层级，
+        // 四个预设的色条会长得几乎一样。
+        public System.Windows.Media.SolidColorBrush SecondaryTextBrush => ToBrush(Colors.TextSecondary);
+
         private static System.Windows.Media.SolidColorBrush ToBrush(string? hex)
         {
             try
@@ -576,8 +620,8 @@ public partial class SettingsWindow : Window
                     {
                         // 开启时立即按当前系统深浅色切换一次，让"跟随"即刻可见。
                         var skinId = SystemThemeWatcher.IsAppsLightTheme()
-                            ? ThemePresets.FluentLightId
-                            : ThemePresets.FluentDarkId;
+                            ? ThemePresets.PaperId
+                            : ThemePresets.GraphiteId;
                         var skin = SkinApplier.Resolve(skinId, settings.CustomThemes);
                         if (skin is not null)
                         {

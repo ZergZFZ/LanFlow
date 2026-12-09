@@ -19,7 +19,7 @@
             <Setter Property="Padding" Value="10,0" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
         </Style>
-        <Style x:Key="SettingsCheckBoxStyle" TargetType="CheckBox">
+        <Style x:Key="SettingsCheckBoxStyle" TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
             <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
             <Setter Property="VerticalAlignment" Value="Center" />
         </Style>
@@ -80,6 +80,25 @@
             <Setter Property="Width" Value="38" />
             <Setter Property="Padding" Value="0" />
             <Setter Property="Margin" Value="8,0,0,0" />
+        </Style>
+        <Style x:Key="AccentSwatchButtonStyle" TargetType="Button">
+            <Setter Property="Width" Value="28" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Margin" Value="0,0,10,0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="{DynamicResource WindowBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border CornerRadius="14"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Window.Resources>
 
@@ -164,7 +183,9 @@
                           Padding="24,18,18,24"
                           HorizontalScrollBarVisibility="Disabled"
                           VerticalScrollBarVisibility="Auto">
-                <Grid>
+                <!-- 用 StackPanel 而不是 Grid：一个分类可以由多个面板纵向拼接而成
+                     （例如「外观」= 皮肤面板 + 透明面板），改分类时不必搬动字段块。 -->
+                <StackPanel>
                     <StackPanel x:Name="AppearancePanel">
                         <Border Style="{StaticResource SettingsSectionStyle}">
                             <StackPanel>
@@ -216,12 +237,15 @@
                                                                 MouseLeftButtonDown="SkinDelete_Click"
                                                                 ToolTip="删除此皮肤" />
                                                     </Grid>
+                                                    <!-- 色条只放四个「一眼能分」的角色：底 / 强调 / 正文 / 次级文字。
+                                                         之前是 底/表面/强调/正文/悬停 五格：浅色主题下前两格几乎同色、
+                                                         深色主题下首尾都近黑，四个预设的色条看起来长得一样。
+                                                         这四格在任何配色下都不会糊在一起，也正好概括了一套配色的性格。 -->
                                                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                                        <Border Width="20" Height="14" CornerRadius="3,0,0,3" Background="{Binding PanelBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
-                                                        <Border Width="20" Height="14" Background="{Binding SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
-                                                        <Border Width="20" Height="14" Background="{Binding AccentBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
-                                                        <Border Width="20" Height="14" Background="{Binding TextPrimaryBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
-                                                        <Border Width="20" Height="14" CornerRadius="0,3,3,0" Background="{Binding HoverBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,1,1" />
+                                                        <Border Width="24" Height="14" CornerRadius="3,0,0,3" Background="{Binding PanelBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
+                                                        <Border Width="24" Height="14" Background="{Binding AccentBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
+                                                        <Border Width="24" Height="14" Background="{Binding TextPrimaryBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,0,1" />
+                                                        <Border Width="24" Height="14" CornerRadius="0,3,3,0" Background="{Binding SecondaryTextBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,1,1,1" />
                                                     </StackPanel>
                                                     <TextBlock Margin="0,6,0,0" Text="{Binding MaterialBadge}" FontSize="10.5" Foreground="{DynamicResource SecondaryTextBrush}" />
                                                 </StackPanel>
@@ -250,6 +274,24 @@
                                                   Checked="BooleanSettingChanged" Unchecked="BooleanSettingChanged" />
                                     </Grid>
                                 </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource SettingsSectionStyle}">
+                            <StackPanel>
+                                <TextBlock Text="强调色" Style="{StaticResource SettingsSectionHeaderStyle}" />
+                                <TextBlock Margin="0,0,0,12"
+                                           Text="与深浅色皮肤独立，用于焦点、选中与高亮元素。"
+                                           Foreground="{DynamicResource SecondaryTextBrush}"
+                                           FontSize="12" />
+                                <StackPanel x:Name="AccentSwatchPanel" Orientation="Horizontal">
+                                    <Button Tag="violet" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="紫罗兰" Background="#8B5CF6" />
+                                    <Button Tag="cyan" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="青色" Background="#06B6D4" />
+                                    <Button Tag="amber" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="琥珀" Background="#F59E0B" />
+                                    <Button Tag="blue" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="蓝色" Background="#2563EB" />
+                                    <Button Tag="mint" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="薄荷" Background="#10B981" />
+                                    <Button Tag="coral" Style="{StaticResource AccentSwatchButtonStyle}" Click="AccentSwatch_Click" ToolTip="珊瑚" Background="#F43F5E" />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -503,7 +545,7 @@
                             </StackPanel>
                         </Border>
                     </StackPanel>
-                </Grid>
+                </StackPanel>
             </ScrollViewer>
         </Grid>
 
