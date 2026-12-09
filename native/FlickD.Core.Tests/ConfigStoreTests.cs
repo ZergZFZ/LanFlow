@@ -130,7 +130,7 @@ public sealed class ConfigStoreTests : IDisposable
 
         var settings = new ConfigStore("Alt+Space", _tempDirectory).Load().Settings;
 
-        Assert.Equal(ThemePresets.FluentLightId, settings.ThemeProfileId);
+        Assert.Equal(ThemePresets.PaperId, settings.ThemeProfileId);
         Assert.False(settings.FollowSystemTheme);
     }
 
@@ -162,7 +162,7 @@ public sealed class ConfigStoreTests : IDisposable
 
         var settings = new ConfigStore("Alt+Space", _tempDirectory).Load().Settings;
 
-        Assert.Equal(ThemePresets.FluentDarkId, settings.ThemeProfileId);
+        Assert.Equal(ThemePresets.GraphiteId, settings.ThemeProfileId);
     }
 
     [Fact]

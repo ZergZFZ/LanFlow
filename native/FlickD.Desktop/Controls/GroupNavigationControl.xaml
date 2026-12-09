@@ -48,20 +48,48 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
                         <Border x:Name="ItemBorder"
-                                Padding="12,0"
                                 Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}"
                                 BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="7">
+                                CornerRadius="{StaticResource Radius.Small}"
+                                SnapsToDevicePixels="True">
                             <Grid>
-                                <TextBlock Text="{Binding Name}"
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <!-- 选中指示条：贴左内边缘的 3px 强调色竖条。
+                                     不能用负 margin 往边框外推——ListBox 的 ScrollViewer 会裁剪溢出内容，
+                                     竖条会整体跑到可视区外，等于永远不显示。 -->
+                                <Border x:Name="SelectionBar"
+                                        Grid.ColumnSpan="2"
+                                        Width="3"
+                                        Margin="0,7,0,7"
+                                        HorizontalAlignment="Left"
+                                        CornerRadius="1.5"
+                                        Background="{DynamicResource FocusBorderBrush}"
+                                        Visibility="Collapsed" />
+                                <TextBlock Grid.Column="0"
+                                           Text="{Binding Name}"
+                                           Margin="10,0,6,0"
                                            VerticalAlignment="Center"
                                            Foreground="{TemplateBinding Foreground}"
                                            FontSize="{Binding GroupLabelFontSize, RelativeSource={RelativeSource AncestorType={x:Type local:GroupNavigationControl}}}"
                                            TextTrimming="CharacterEllipsis"
                                            ToolTip="{Binding Name}"
                                            AutomationProperties.Name="{Binding Name}" />
+                                <!-- 每组右侧显示项目数：扫一眼就知道哪组有东西、哪组是空的。
+                                     空组显示破折号而不是 0，避免一排「0」造成噪音。 -->
+                                <TextBlock x:Name="GroupCount"
+                                           Grid.Column="1"
+                                           Margin="0,0,9,0"
+                                           VerticalAlignment="Center"
+                                           FontSize="10"
+                                           Foreground="{DynamicResource TextTertiaryBrush}"
+                                           Text="{Binding Items.Count}"
+                                           AutomationProperties.Name="{Binding Items.Count}" />
                                 <Border x:Name="ReorderIndicator"
+                                        Grid.ColumnSpan="2"
                                         Height="2"
                                         VerticalAlignment="Bottom"
                                         Margin="4,0,4,0"
@@ -79,17 +107,26 @@
                                 <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource GroupTabSelectedBrush}" />
-                                <Setter Property="FontWeight" Value="SemiBold" />
+                                <!-- Spotify 侧边栏：选中项靠白字 + 加粗 + 绿色指示条区分，
+                                     绿色不做背景填充（文档 Don't：绿色仅功能性使用）。 -->
+                                <Setter TargetName="ItemBorder" Property="Background" Value="Transparent" />
+                                <Setter TargetName="SelectionBar" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="GroupCount" Property="Foreground" Value="{DynamicResource FocusBorderBrush}" />
+                                <Setter Property="FontWeight" Value="Bold" />
                                 <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
                             </Trigger>
                             <Trigger Property="IsKeyboardFocusWithin" Value="True">
                                 <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource FocusBorderBrush}" />
-                                <Setter TargetName="ItemBorder" Property="BorderThickness" Value="2" />
+                                <Setter TargetName="ItemBorder" Property="BorderThickness" Value="1" />
                             </Trigger>
                             <DataTrigger Binding="{Binding GroupLayout, RelativeSource={RelativeSource AncestorType={x:Type local:GroupNavigationControl}}}" Value="top">
                                 <Setter Property="Margin" Value="0,0,4,0" />
                                 <Setter Property="MaxWidth" Value="180" />
+                                <!-- 顶部横排时不显示计数：横向空间本来就紧，数字会把标签挤成省略号 -->
+                                <Setter TargetName="GroupCount" Property="Visibility" Value="Collapsed" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Items.Count}" Value="0">
+                                <Setter TargetName="GroupCount" Property="Text" Value="—" />
                             </DataTrigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>

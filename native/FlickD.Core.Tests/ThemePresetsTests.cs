@@ -14,7 +14,7 @@ public sealed class ThemePresetsTests
             ThemePresets.All.Select(s => s.Id).Distinct().Count(),
             ThemePresets.All.Count);
         Assert.Equal(
-            [ThemePresets.FluentLightId, ThemePresets.FluentDarkId, ThemePresets.ContrastId, ThemePresets.GlassId],
+            [ThemePresets.GraphiteId, ThemePresets.DeepSpaceId, ThemePresets.PaperId, ThemePresets.MistId],
             ThemePresets.All.Select(s => s.Id).ToArray());
     }
 
@@ -46,15 +46,15 @@ public sealed class ThemePresetsTests
                 skin.Name + " material");
             Assert.True(skin.Opacity is null or >= 0.40 and <= 1.00, skin.Name + " opacity");
         }
-        Assert.Equal("acrylic", ThemePresets.Glass.Material);
-        Assert.Equal(0.68, ThemePresets.Glass.Opacity);
+        Assert.Equal("acrylic", ThemePresets.DeepSpace.Material);
+        Assert.Equal(0.82, ThemePresets.DeepSpace.Opacity);
     }
 
     [Theory]
-    [InlineData(ThemePresets.FluentLightId, "light")]
-    [InlineData(ThemePresets.FluentDarkId, "dark")]
-    [InlineData(ThemePresets.ContrastId, "light")]
-    [InlineData(ThemePresets.GlassId, "dark")]
+    [InlineData(ThemePresets.GraphiteId, "dark")]
+    [InlineData(ThemePresets.DeepSpaceId, "dark")]
+    [InlineData(ThemePresets.PaperId, "light")]
+    [InlineData(ThemePresets.MistId, "light")]
     public void BuiltInSkinsDeriveThemeFromPanelLuminance(string id, string expected)
     {
         var skin = ThemePresets.All.Single(s => s.Id == id);

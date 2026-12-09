@@ -6,7 +6,7 @@
     <Color x:Key="Color.Neutral.100">#FFE9ECF2</Color>
     <Color x:Key="Color.Neutral.700">#FF344054</Color>
     <Color x:Key="Color.Neutral.900">#FF121826</Color>
-    <Color x:Key="Color.Accent.500">#FF5B67D6</Color>
+    <Color x:Key="Color.Accent.500">#FF8B5CF6</Color>
     <Color x:Key="Color.Danger.500">#FFD04444</Color>
 
     <System:Double x:Key="Space.1">4</System:Double>
@@ -14,9 +14,21 @@
     <System:Double x:Key="Space.3">12</System:Double>
     <System:Double x:Key="Space.4">16</System:Double>
 
-    <CornerRadius x:Key="Radius.Small">5</CornerRadius>
+    <CornerRadius x:Key="Radius.Small">4</CornerRadius>
     <CornerRadius x:Key="Radius.Medium">8</CornerRadius>
-    <Duration x:Key="Motion.Fast">0:0:0.1</Duration>
+    <CornerRadius x:Key="Radius.Card">8</CornerRadius>
+    <CornerRadius x:Key="Radius.Large">14</CornerRadius>
+    <!-- Pill 取 16 而不是 9999：WPF 的 Border 不会把超大圆角夹到「高度的一半」，
+         半径远大于控件尺寸时几何会退化成一条巨大的椭圆轮廓（搜索框聚焦、图标按钮悬停时肉眼可见）。
+         16 能让 32px 的图标按钮成为正圆，38px 高的搜索框也接近胶囊。 -->
+    <CornerRadius x:Key="Radius.Pill">16</CornerRadius>
+
+    <!-- 动效令牌：150/240/360ms + 标准/弹簧贝塞尔曲线。P0 仅定义，暂未套用。 -->
+    <Duration x:Key="Motion.Fast">0:0:0.15</Duration>
+    <Duration x:Key="Motion.Base">0:0:0.24</Duration>
+    <Duration x:Key="Motion.Slow">0:0:0.36</Duration>
+    <KeySpline x:Key="Motion.Ease.Standard" ControlPoint1="0.215,0.61" ControlPoint2="0.355,1" />
+    <KeySpline x:Key="Motion.Ease.Spring" ControlPoint1="0.34,1.56" ControlPoint2="0.64,1" />
     <System:Double x:Key="Font.Size.Body">13</System:Double>
     <System:Double x:Key="Font.Size.Caption">12</System:Double>
     <System:Double x:Key="Icon.Size.Command">16</System:Double>
