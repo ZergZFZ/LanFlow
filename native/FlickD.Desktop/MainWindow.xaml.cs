@@ -148,6 +148,7 @@ public partial class MainWindow : System.Windows.Window
         _animationPreferenceService.PreferenceChanged += AnimationPreferenceService_PreferenceChanged;
         _systemThemeWatcher.AppsLightThemeChanged += OnSystemAppsThemeChanged;
         DataContext = _viewModel;
+        InitializePanel();
         ((INotifyCollectionChanged)_viewModel.VisibleItems).CollectionChanged += VisibleItems_CollectionChanged;
         _activeLayoutMode = NormalizeLayoutMode(_viewModel.Settings.LayoutMode);
         ItemList.Loaded += (_, _) =>
@@ -357,7 +358,7 @@ public partial class MainWindow : System.Windows.Window
             _viewModel.StatusText = "配置文件已损坏，已自动备份并启用新配置";
             MessageBox.Show(
                 this,
-                _configLoadWarning + "\n\n可在“设置 → 关于”中查看配置位置并恢复备份文件。",
+                _configLoadWarning + "\n\n可在“设置 → 数据与维护”中查看配置位置并恢复备份文件。",
                 "FlickD 配置提示",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -390,6 +391,7 @@ public partial class MainWindow : System.Windows.Window
     {
         _settingsWindow?.CloseForOwnerShutdown();
         _isClosed = true;
+        _feedbackTimer.Stop();
         ((INotifyCollectionChanged)_viewModel.VisibleItems).CollectionChanged -= VisibleItems_CollectionChanged;
         ItemList.SizeChanged -= ItemList_SizeChanged;
         DetachVirtualizingPanel();
@@ -442,6 +444,8 @@ public partial class MainWindow : System.Windows.Window
     // 主面板激活后直接输入即搜索：把焦点与光标放到搜索框，无需先点击搜索框。
     public void FocusSearch()
     {
+        if (NewGroupOverlay.IsVisible) { NewGroupNameBox.Focus(); return; }
+        if (_isEditMode) { EditToggle.Focus(); return; }
         SearchBox.Focus();
         SearchBox.SelectAll();
     }
@@ -500,15 +504,15 @@ public partial class MainWindow : System.Windows.Window
     {
         if (_cropWindow is not null) return; // 防重入
 
+        var wasVisible = IsVisible;
+        if (wasVisible) Hide();
         var shot = ScreenshotService.CaptureAllScreens();
         if (shot is null)
         {
+            if (wasVisible) Show();
             _viewModel.StatusText = "截图失败：无法抓取屏幕";
             return;
         }
-
-        var wasVisible = IsVisible;
-        if (wasVisible) Hide(); // 截图前隐藏自身，避免 FlickD 入镜
 
         _cropWindow = new ScreenshotCropWindow(shot, _viewModel.Settings);
         _cropWindow.Closed += (_, _) =>
@@ -598,7 +602,7 @@ public partial class MainWindow : System.Windows.Window
     {
         base.OnDeactivated(e);
 
-        if (!IsVisible || _isEditMode || _isModalOperationActive || IsExiting())
+        if (!IsVisible || KeepPanelOpen || IsExiting())
         {
             return;
         }
@@ -608,7 +612,7 @@ public partial class MainWindow : System.Windows.Window
         // 若立即隐藏就会出现“右键闪退”。延迟到 Background 优先级可确保计数已稳定。
         Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
-            if (IsVisible && !_isEditMode && !_isModalOperationActive && !IsExiting() && _openContextMenus == 0 && !_isContextMenuActivationPending)
+            if (IsVisible && !IsActive && !KeepPanelOpen && !IsExiting() && _openContextMenus == 0 && !_isContextMenuActivationPending)
             {
                 Hide();
             }
@@ -719,7 +723,16 @@ public partial class MainWindow : System.Windows.Window
     // 输入过程中同步刷新空状态（搜索无结果 vs 分组为空）。
     private void SearchBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
     {
-        RefreshEmptyState();
+        if (_viewModel is null) return;
+        _feedbackTimer.Stop();
+        ItemList.SelectedIndex = -1;
+        _lastSelectedItemId = null;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (_isClosed) return;
+            RefreshEmptyState();
+            if (IsSearching) SetCurrentVerticalOffset(0);
+        });
     }
 
     // 搜索框内方向键移动结果选择：不改变搜索文本与分组数据。
@@ -843,8 +856,6 @@ public partial class MainWindow : System.Windows.Window
         var original = session.Original;
         session.PreviewRequested += (_, settings) => ApplySettingsPreview(settings);
 
-        var wasEditMode = _isEditMode;
-        SetEditMode(true, "设置中：可同时查看和管理启动项");
         var settingsWindow = new SettingsWindow(session, _iconService.Clear, CreateMaintenanceService()) { Owner = this };
         _settingsWindow = settingsWindow;
         settingsWindow.RecordingStateChanged += (_, recording) => _sequenceTriggerHost.SetSuspended(recording);
@@ -890,17 +901,15 @@ public partial class MainWindow : System.Windows.Window
                 if (!completed)
                 {
                     _settingsCoordinator.Restore(_viewModel.Settings);
-                    SetEditMode(wasEditMode, null);
                     return;
                 }
 
-                SetEditMode(false, "设置已保存");
+                _viewModel.StatusText = "设置已保存";
             }
             catch (Exception ex)
             {
                 _settingsCoordinator.Restore(_viewModel.Settings);
                 _viewModel.StatusText = $"保存失败：{ex.Message}";
-                SetEditMode(wasEditMode, null);
             }
             finally
             {
@@ -1041,6 +1050,12 @@ public partial class MainWindow : System.Windows.Window
 
     private void VisibleItems_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        RefreshEmptyState();
+        if (IsSearching)
+        {
+            _ = LoadVisibleIconsAsync();
+            return;
+        }
         PreserveCurrentSnapshotAfterCollectionChange();
         _ = LoadVisibleIconsAsync();
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => RestoreViewState(reuseOffset: true));
@@ -1109,7 +1124,7 @@ public partial class MainWindow : System.Windows.Window
 
     private void SaveCurrentViewState(string layoutMode)
     {
-        if (_viewModel.SelectedGroup is not { } group)
+        if (IsSearching || _viewModel.SelectedGroup is not { } group)
         {
             return;
         }
@@ -1144,7 +1159,7 @@ public partial class MainWindow : System.Windows.Window
 
     private void RestoreViewState(bool reuseOffset)
     {
-        if (_viewModel.SelectedGroup is not { } group)
+        if (IsSearching || _viewModel.SelectedGroup is not { } group)
         {
             return;
         }
@@ -1401,24 +1416,27 @@ public partial class MainWindow : System.Windows.Window
     {
         _isEditMode = enabled;
         IsEditMode = enabled;
-        EditHint.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-        _viewModel.StatusText = statusText ?? (enabled ? "编辑模式：拖拽分组排序，右键管理项目和分组" : "就绪");
+        SearchBox.IsEnabled = !enabled;
+        SearchPrompt.Text = enabled ? "正在整理 · 拖动调整顺序，Esc 完成" : "搜索所有分组 · 支持拼音首字母";
+        EditToggle.Content = enabled ? "完成" : "整理";
+        if (enabled) EditToggle.SetResourceReference(BackgroundProperty, "AccentSoftBrush");
+        else EditToggle.ClearValue(BackgroundProperty);
+        _feedbackTimer.Stop();
+        if (statusText is not null) _viewModel.StatusText = statusText;
+        RefreshEmptyState();
+        FocusSearch();
     }
 
     private void GroupNavigation_GroupInvoked(object sender, GroupNavigationEventArgs e)
     {
-        if (_viewModel.Settings.GroupSwitchMode != SettingsOptionValues.GroupSwitchClick)
-        {
-            return;
-        }
-
+        if (IsSearching) ClearQuery_Click(sender, e);
         SyncSelectedGroupWithCoordinator();
         _groupSwitchCoordinator.RequestClick(e.Group);
     }
 
     private void GroupNavigation_GroupHovered(object sender, GroupNavigationEventArgs e)
     {
-        if (_isEditMode ||
+        if (_isEditMode || IsSearching || KeepPanelOpen || _openContextMenus > 0 ||
             _viewModel.Settings.GroupSwitchMode != SettingsOptionValues.GroupSwitchHover)
         {
             return;
@@ -1437,7 +1455,7 @@ public partial class MainWindow : System.Windows.Window
 
     private void GroupNavigation_GroupDragHovered(object sender, GroupNavigationEventArgs e)
     {
-        if (!_isEditMode || _dragDropCoordinator.StartedWhileFiltering)
+        if (!_isEditMode || _draggedItem is null || _dragDropCoordinator.StartedWhileFiltering)
         {
             return;
         }
@@ -1445,10 +1463,12 @@ public partial class MainWindow : System.Windows.Window
         SyncSelectedGroupWithCoordinator();
         if (e.IsActive)
         {
+            ShowDropHint($"松开移到「{e.Group.Name}」");
             _groupSwitchCoordinator.BeginDragHover(e.Group);
         }
         else
         {
+            ClearDropHint();
             _groupSwitchCoordinator.CancelDragHover(e.Group);
         }
     }
@@ -1674,6 +1694,7 @@ public partial class MainWindow : System.Windows.Window
 
     private void RefreshEmptyState()
     {
+        UpdatePanelChrome();
         var hasItems = _viewModel.VisibleItems.Any();
         EmptyPanel.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
         if (hasItems)
@@ -1683,6 +1704,7 @@ public partial class MainWindow : System.Windows.Window
 
         var isSearching = !string.IsNullOrWhiteSpace(_viewModel.SearchText);
         EmptyGroupHint.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
+        EmptyActions.Visibility = EmptyGroupHint.Visibility;
         EmptySearchHint.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = isSearching ? "没有匹配的项目" : "这个分组还是空的";
         // E721 = 搜索，E838 = 文件夹（E8B7 是「页」，实测不是文件夹）。空分组给「往里放东西」的暗示，搜索无结果给「再找找」的暗示。
@@ -1794,8 +1816,10 @@ public partial class MainWindow : System.Windows.Window
 
     private void ItemList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (!_isEditMode && !_viewModel.Settings.OpenItemsOnSingleClick)
+        if (!_isEditMode && !_viewModel.Settings.OpenItemsOnSingleClick &&
+            GetParent<ListBoxItem>(e.OriginalSource as DependencyObject)?.DataContext is LauncherItem item)
         {
+            ItemList.SelectedItem = item;
             LaunchSelectedItem();
         }
     }
@@ -1867,13 +1891,13 @@ public partial class MainWindow : System.Windows.Window
         menu.Closed += LauncherContextMenu_Closed;
         var itemStyle = (Style)FindResource("LauncherMenuItem");
 
-        var edit = new MenuItem { Header = "编辑", Style = itemStyle };
+        var edit = new MenuItem { Header = "编辑名称、路径与别名…", Style = itemStyle };
         edit.Click += EditSelectedItem_Click;
-        var remove = new MenuItem { Header = "从当前分组移除", Style = itemStyle };
+        var remove = new MenuItem { Header = "移除启动项", ToolTip = "不会删除原文件", Style = itemStyle };
         remove.Click += RemoveSelectedItem_Click;
 
         var moveMenu = new MenuItem { Header = "移动到分组", Style = itemStyle };
-        var currentGroup = _viewModel.SelectedGroup;
+        var currentGroup = FindOwner(item);
         if (currentGroup != null && _viewModel.Config?.Groups != null)
         {
             foreach (var group in _viewModel.Config.Groups)
@@ -1886,16 +1910,19 @@ public partial class MainWindow : System.Windows.Window
         }
         if (moveMenu.Items.Count == 0) moveMenu.IsEnabled = false;
 
+        var locate = new MenuItem { Header = "打开所在文件夹", Style = itemStyle };
+        locate.Click += (_, _) => OpenContainingFolder(item);
+        menu.Items.Add(locate);
         menu.Items.Add(edit);
-        menu.Items.Add(remove);
         menu.Items.Add(moveMenu);
+        menu.Items.Add(remove);
         return menu;
     }
 
     private void MoveItemToGroupMenu_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuItem { Tag: Group targetGroup } || ItemList.SelectedItem is not LauncherItem item) return;
-        var sourceGroup = _viewModel.SelectedGroup;
+        var sourceGroup = FindOwner(item);
         if (sourceGroup is null || sourceGroup == targetGroup) return;
         MoveItemWithCoordinator(item, sourceGroup, targetGroup, targetGroup.Items.Count);
     }
@@ -1921,9 +1948,9 @@ public partial class MainWindow : System.Windows.Window
     // 启动目标程序走 Windows Shell（UseShellExecute=true）。部分目标（Store 应用、需 COM
     // 激活、文件关联触发慢处理器的程序）会让 ShellExecuteEx 在调用线程上阻塞 2-3 秒。若直接跑在
     // UI 线程会导致面板卡死，因此先立即隐藏面板，再把实际启动放到后台线程，UI 全程不阻塞。
-    private async void LaunchSelectedItem()
+    private void LaunchSelectedItem()
     {
-        if (ItemList.SelectedItem is not LauncherItem item)
+        if (_isEditMode || ItemList.SelectedItem is not LauncherItem item)
         {
             return;
         }
@@ -1932,6 +1959,11 @@ public partial class MainWindow : System.Windows.Window
         // 选中态是给键盘导航用的临时光标，不是「最近打开」标记。
         ClearItemSelection();
 
+        LaunchEntry(item);
+    }
+
+    private async void LaunchEntry(LauncherItem item)
+    {
         // 先隐藏面板，避免 ShellExecute 阻塞期间界面卡顿。
         if (!_isEditMode)
         {
@@ -1942,6 +1974,7 @@ public partial class MainWindow : System.Windows.Window
         {
             await Task.Run(() => _launcherService.Open(item.Path));
             item.UseCount++;
+            item.LastUsedUtc = DateTimeOffset.UtcNow;
             _viewModel.RefreshVisibleItems();
             _viewModel.Save();
             _viewModel.StatusText = $"已启动：{item.Name}";
@@ -2023,7 +2056,7 @@ public partial class MainWindow : System.Windows.Window
     private void CloseNewGroupOverlay()
     {
         NewGroupOverlay.Visibility = Visibility.Collapsed;
-        Focus();
+        FocusSearch();
     }
 
     private void RenameSelectedGroup_Click(object sender, RoutedEventArgs e)
@@ -2037,7 +2070,7 @@ public partial class MainWindow : System.Windows.Window
     private void RenameGroup(Group group)
     {
         var dialog = new Views.EditGroupWindow(group.Name, "重命名分组") { Owner = this };
-        if (dialog.ShowDialog() != true)
+        if (!ShowPanelDialog(dialog))
         {
             return;
         }
@@ -2057,13 +2090,14 @@ public partial class MainWindow : System.Windows.Window
 
     private void DeleteGroup(Group group)
     {
-        if (MessageBox.Show($"确定删除分组“{group.Name}”及其中的所有项目吗？", "删除确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        if (MessageBox.Show(this, $"删除分组“{group.Name}”及其中的启动项？不会删除原文件。", "删除分组", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }
 
         var index = _viewModel.Config.Groups.IndexOf(group);
         _viewModel.Config.Groups.Remove(group);
+        if (_viewModel.Config.Groups.Count == 0) _viewModel.Config.Groups.Add(new Group { Name = "常用" });
         _viewModel.SelectedGroup = _viewModel.Config.Groups.ElementAtOrDefault(Math.Min(index, _viewModel.Config.Groups.Count - 1));
         _viewModel.RefreshGroups();
         _viewModel.Save();
@@ -2168,7 +2202,7 @@ public partial class MainWindow : System.Windows.Window
         }
 
         var dialog = new Views.EditItemWindow(string.Empty, string.Empty, "添加项目") { Owner = this };
-        if (dialog.ShowDialog() != true)
+        if (!ShowPanelDialog(dialog))
         {
             return;
         }
@@ -2179,7 +2213,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        var item = new LauncherItem { Name = dialog.ItemName, Path = dialog.ItemPath };
+        var item = new LauncherItem { Name = dialog.ItemName, Path = dialog.ItemPath, Aliases = dialog.ItemAliases };
         _viewModel.SelectedGroup.Items.Add(item);
         _viewModel.RefreshVisibleItems();
         _viewModel.Save();
@@ -2193,19 +2227,21 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        var dialog = new Views.EditItemWindow(item.Name, item.Path, "编辑项目") { Owner = this };
-        if (dialog.ShowDialog() != true)
+        if (FindOwner(item) is not { } owner) return;
+        var dialog = new Views.EditItemWindow(item.Name, item.Path, "编辑项目", item.Aliases) { Owner = this };
+        if (!ShowPanelDialog(dialog))
         {
             return;
         }
 
-        if (_viewModel.SelectedGroup.Items.Any(existing => existing != item && string.Equals(existing.Path, dialog.ItemPath, StringComparison.OrdinalIgnoreCase)))
+        if (owner.Items.Any(existing => existing != item && string.Equals(existing.Path, dialog.ItemPath, StringComparison.OrdinalIgnoreCase)))
         {
             MessageBox.Show("当前分组已经包含该项目。", "无法保存", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         var oldPath = item.Path;
+        item.Aliases = dialog.ItemAliases;
         item.Name = dialog.ItemName;
         item.Path = dialog.ItemPath;
         item.IconImage = null;
@@ -2222,13 +2258,14 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        var dialog = new Views.EditItemWindow(item.Name, item.Path, "编辑名称") { Owner = this };
-        if (dialog.ShowDialog() != true)
+        var dialog = new Views.EditItemWindow(item.Name, item.Path, "编辑名称", item.Aliases) { Owner = this };
+        if (!ShowPanelDialog(dialog))
         {
             return;
         }
 
         item.Name = dialog.ItemName;
+        item.Aliases = dialog.ItemAliases;
         _viewModel.RefreshVisibleItems();
         _viewModel.Save();
     }
@@ -2240,15 +2277,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        if (MessageBox.Show($"确定从“{_viewModel.SelectedGroup.Name}”移除“{item.Name}”吗？", "删除确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
-        {
-            return;
-        }
-
-        _viewModel.SelectedGroup.Items.Remove(item);
-        _viewModel.RefreshVisibleItems();
-        _viewModel.Save();
-        RefreshEmptyState();
+        RemoveEntry(item);
     }
 
     private void DeleteItem_Click(object sender, RoutedEventArgs e)
@@ -2258,11 +2287,7 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
-        group.Items.Remove(item);
-        _viewModel.RefreshVisibleItems();
-        _viewModel.Save();
-        RefreshEmptyState();
-        _viewModel.StatusText = $"已删除：{item.Name}";
+        RemoveEntry(item);
     }
 
     private void ItemDeleteButton_PreviewMouseDoubleClick(object sender, MouseButtonEventArgs e) => e.Handled = true;
@@ -2271,7 +2296,8 @@ public partial class MainWindow : System.Windows.Window
     {
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
         {
-            e.Effects = DragDropEffects.Copy;
+            e.Effects = IsSearching || _viewModel.SelectedGroup is null ? DragDropEffects.None : DragDropEffects.Copy;
+            if (e.Effects == DragDropEffects.Copy) ShowDropHint($"松开添加到「{_viewModel.SelectedGroupName}」");
             e.Handled = true;
             return;
         }
@@ -2283,7 +2309,8 @@ public partial class MainWindow : System.Windows.Window
             Point position = e.GetPosition(ItemList);
             UpdateDragGhost(e.GetPosition(this));
             AutoScrollDuringDrag(position);
-            UpdateDragOrder(e);
+            var update = UpdateDragOrder(e);
+            ShowDropHint($"「{_viewModel.SelectedGroupName}」 · 第 {update.TargetIndex + 1} 位");
             e.Effects = DragDropEffects.Move;
             e.Handled = true;
             return;
@@ -2295,8 +2322,9 @@ public partial class MainWindow : System.Windows.Window
 
     private void ItemList_Drop(object sender, DragEventArgs e)
     {
+        ClearDropHint();
         _groupSwitchCoordinator.EndDrag();
-        if (_viewModel.SelectedGroup is null)
+        if (IsSearching || _viewModel.SelectedGroup is null)
         {
             return;
         }
@@ -2321,14 +2349,19 @@ public partial class MainWindow : System.Windows.Window
             return;
         }
 
+        AddPickedPaths(paths);
+    }
+
+    private void AddPickedPaths(string[] paths)
+    {
         int addedCount = AddPathsToSelectedGroup(paths);
-        _viewModel.StatusText = addedCount == 0 ? "\u6CA1\u6709\u53EF\u6DFB\u52A0\u7684\u65B0\u9879\u76EE" : $"\u5DF2\u6DFB\u52A0 {addedCount} \u4E2A\u9879\u76EE";
         if (addedCount > 0)
         {
             _viewModel.RefreshVisibleItems();
             _viewModel.Save();
             RefreshEmptyState();
         }
+        _viewModel.StatusText = addedCount == 0 ? "没有可添加的新项目" : $"已添加 {addedCount} 个项目";
     }
 
     private void ItemList_PreviewMouseMove(object sender, MouseEventArgs e)
@@ -2356,6 +2389,7 @@ public partial class MainWindow : System.Windows.Window
             _groupSwitchCoordinator.EndDrag();
             _dragDropCoordinator.Cancel(_dragDropCoordinator.Generation);
             CloseDragGhost();
+            ClearDropHint();
             _draggedItem = null;
         }
     }

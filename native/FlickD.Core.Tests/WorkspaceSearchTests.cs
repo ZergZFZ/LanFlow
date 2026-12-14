@@ -59,13 +59,51 @@ public sealed class WorkspaceSearchTests
     [Fact]
     public void PrefixBeatsContains_RegardlessOfUseCount()
     {
-        // 企业微信 useCount=0 但名称前缀命中（5 分）应排在名称包含（3 分）之前——
-        // 等等，"微信" 是「微信」的前缀（5 分），也是「企业微信」的包含（3 分）。
-        var matches = WorkspaceSearch.Search(CreateConfig(), "微信");
+        var config = CreateConfig();
+        config.Groups[1].Items[1].UseCount = 99;
+        var matches = WorkspaceSearch.Search(config, "微");
 
         Assert.True(matches[0].Score > matches[1].Score);
         Assert.Equal(5, matches[0].Score);
         Assert.Equal(3, matches[1].Score);
+    }
+
+    [Fact]
+    public void ExactNameAndAlias_BeatFrequentPrefix_WithoutDuplicates()
+    {
+        var exact = Item("Code.lnk", "");
+        var alias = Item("Editor", "");
+        alias.Aliases = "代码， CODE ; 编辑器、code";
+        var prefix = Item("Code Studio", "", useCount: 100);
+        var config = new AppConfig { Groups = [new Group { Items = [prefix, alias, exact] }] };
+        Assert.Equal(new[] { exact, alias, prefix }, WorkspaceSearch.Search(config, " code ").Select(m => m.Item));
+        Assert.Same(alias, Assert.Single(WorkspaceSearch.Search(config, "bjq")).Item);
+    }
+
+    [Fact]
+    public void Recent_IsLimitedAndCrossGroup_WithoutChangingManualOrder()
+    {
+        var config = CreateConfig();
+        var first = config.Groups[0].Items[0];
+        var second = config.Groups[0].Items[1];
+        var third = config.Groups[1].Items[0];
+        first.LastUsedUtc = DateTimeOffset.UnixEpoch;
+        second.LastUsedUtc = DateTimeOffset.UnixEpoch.AddHours(2);
+        third.LastUsedUtc = DateTimeOffset.UnixEpoch.AddHours(1);
+        Assert.Equal(new[] { second, third }, WorkspaceSearch.Recent(config, 2).Select(m => m.Item));
+        Assert.Equal(3, WorkspaceSearch.Recent(config).Count);
+        Assert.Same(first, config.Groups[0].Items[0]);
+        Assert.Equal("custom", config.Groups[0].SortMode);
+    }
+
+    [Fact]
+    public void EqualFrequency_UsesLastLaunchAsTiebreaker()
+    {
+        var config = CreateConfig();
+        var recent = Item("微信", "");
+        recent.LastUsedUtc = DateTimeOffset.UnixEpoch;
+        config.Groups[1].Items.Add(recent);
+        Assert.Same(recent, WorkspaceSearch.Search(config, "微信")[0].Item);
     }
 
     [Fact]

@@ -95,7 +95,11 @@ public partial class SettingsWindow : Window
                 new PreviewThrottle<double>(
                     PreviewInterval,
                     scheduler,
-                    value => _viewModel.UpdateContinuousSetting(settingKey, value)));
+                    value =>
+                    {
+                        _viewModel.UpdateContinuousSetting(settingKey, value);
+                        RunWhileLoading(RefreshDensitySelection);
+                    }));
         }
 
         _previewThrottles.Add(
@@ -123,13 +127,7 @@ public partial class SettingsWindow : Window
             GridLayoutRadio.IsChecked = true;
         }
 
-        IconSizeSlider.Value = Working.IconSize;
-        CardWidthSlider.Value = Working.CardWidth;
-        CardHeightSlider.Value = Working.CardHeight;
-        TextSizeSlider.Value = Working.TextSize;
-        ItemSpacingSlider.Value = Working.ItemSpacing;
-        RowSpacingSlider.Value = Working.RowSpacing;
-        ContentPaddingSlider.Value = Working.ContentPadding;
+        LoadDensityControls();
         ShowTitleCheck.IsChecked = Working.ShowItemTitle;
         ShowFullNameCheck.IsChecked = Working.ShowFullItemName;
         ShowShortcutBadgeCheck.IsChecked = Working.ShowShortcutBadge;
@@ -199,38 +197,58 @@ public partial class SettingsWindow : Window
         ShowCategory(category.Id);
     }
 
+    private void NavigateHotkeys_Click(object sender, RoutedEventArgs e)
+    {
+        CategoryList.SelectedItem = _viewModel.Categories.Single(category => category.Id == "interaction");
+        CategoryContentScrollViewer.ScrollToBottom();
+    }
+
     private void ShowCategory(string categoryId)
     {
-        if (AppearancePanel is null) return;
-
-        var panels = new[]
-        {
-            AppearancePanel,
-            LayoutPanel,
-            GroupsPanel,
-            TransparencyPanel,
-            InteractionPanel,
-            StartupPanel,
-            OcrPanel,
-            PerformancePanel,
-            AboutPanel,
-        };
-        foreach (var panel in panels) panel.Visibility = Visibility.Collapsed;
-
-        // 一个分类可以由多个面板纵向拼接（容器是 StackPanel）：
-        // 透明度归外观、快捷键归交互、缓存与性能归关于。
-        var selectedPanels = categoryId switch
-        {
-            "layout" => new[] { LayoutPanel },
-            "groups" => new[] { GroupsPanel },
-            "interaction" => new[] { InteractionPanel, StartupPanel },
-            "extensions" => new[] { OcrPanel },
-            "about" => new[] { AboutPanel, PerformancePanel },
-            _ => new[] { AppearancePanel, TransparencyPanel },
-        };
-        foreach (var panel in selectedPanels) panel.Visibility = Visibility.Visible;
+        if (AboutPanel is null) return;
+        GeneralPanel.Visibility = VisibleFor("general");
+        AppearancePanel.Visibility = TransparencyPanel.Visibility = VisibleFor("appearance");
+        LayoutPanel.Visibility = GroupsPanel.Visibility = VisibleFor("layout");
+        InteractionPanel.Visibility = HotkeysPanel.Visibility = VisibleFor("interaction");
+        OcrPanel.Visibility = VisibleFor("capture");
+        DataPanel.Visibility = VisibleFor("data");
+        AboutPanel.Visibility = VisibleFor("about");
         CategoryContentScrollViewer?.ScrollToTop();
+
+        Visibility VisibleFor(string id) => id == categoryId ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private void LoadDensityControls()
+    {
+        IconSizeSlider.Value = Working.IconSize;
+        CardWidthSlider.Value = Working.CardWidth;
+        CardHeightSlider.Value = Working.CardHeight;
+        TextSizeSlider.Value = Working.TextSize;
+        ItemSpacingSlider.Value = Working.ItemSpacing;
+        RowSpacingSlider.Value = Working.RowSpacing;
+        ContentPaddingSlider.Value = Working.ContentPadding;
+        RefreshDensitySelection();
+    }
+
+    private void RefreshDensitySelection()
+    {
+        var density = _viewModel.CurrentDensity;
+        CompactDensity.IsChecked = density == "compact";
+        StandardDensity.IsChecked = density == "standard";
+        SpaciousDensity.IsChecked = density == "spacious";
+        CustomDensityLabel.Visibility = density == "custom" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void Density_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isLoading || sender is not RadioButton { Tag: string preset, IsChecked: true }) return;
+        FlushPreviewThrottles();
+        _viewModel.ApplyDensity(preset);
+        RunWhileLoading(LoadDensityControls);
+        RefreshValueLabels();
+    }
+
+    private void AdvancedColors_Expanded(object sender, RoutedEventArgs e) => RefreshColorPickerButtons();
 
     private void ThemeColorChanged(object sender, TextChangedEventArgs e)
     {
@@ -247,6 +265,7 @@ public partial class SettingsWindow : Window
             }
             settings.Theme = "custom";
         });
+        if (SkinModifiedHint.Visibility != Visibility.Visible) RefreshSkinList();
         RefreshSkinHint();
         RefreshColorPickerButtons();
         RefreshAccentSwatches();
@@ -403,7 +422,7 @@ public partial class SettingsWindow : Window
         e.Handled = true;
     }
 
-    private void SkinDelete_Click(object sender, MouseButtonEventArgs e)
+    private void SkinDelete_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
         if (_isLoading || sender is not FrameworkElement { Tag: SkinCardViewModel card } || card.IsBuiltIn) return;
@@ -523,9 +542,6 @@ public partial class SettingsWindow : Window
         public System.Windows.Media.SolidColorBrush TextPrimaryBrush => ToBrush(Colors.TextPrimary);
         public System.Windows.Media.SolidColorBrush HoverBrush => ToBrush(Colors.Hover);
 
-        // 色条用的是「底 / 强调 / 正文 / 次级文字」四个角色：
-        // Surface 和 Panel 太接近、Hover 和 Panel 也太接近，一排五个色块看不出层级，
-        // 四个预设的色条会长得几乎一样。
         public System.Windows.Media.SolidColorBrush SecondaryTextBrush => ToBrush(Colors.TextSecondary);
 
         private static System.Windows.Media.SolidColorBrush ToBrush(string? hex)

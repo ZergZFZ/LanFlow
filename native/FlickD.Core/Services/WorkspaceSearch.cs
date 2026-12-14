@@ -7,6 +7,19 @@ namespace FlickD.Desktop.Services;
 // 匹配、排序规则集中在 Core，WPF 只负责输入、展示与动作转发。
 public static class WorkspaceSearch
 {
+    // 只投影现有项目，不向配置插入虚拟分组，也不改变手排顺序。
+    public static IReadOnlyList<SearchMatch> Recent(AppConfig config, int limit = 10) =>
+        config.Groups.SelectMany(group => group.Items
+                .Where(item => item.IsEnabled && item.LastUsedUtc.HasValue)
+                .Select(item => new SearchMatch(group, item, 0)))
+            .OrderByDescending(match => match.Item.LastUsedUtc)
+            .Take(limit)
+            .ToList();
+
+    public static string[] SplitAliases(string? aliases) => string.IsNullOrWhiteSpace(aliases)
+        ? []
+        : aliases.Split(new[] { ',', '，', '、', ';', '；' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
     // 返回带所属分组的匹配结果；空查询返回空集合。
     public static IReadOnlyList<SearchMatch> Search(AppConfig config, string? query)
     {
@@ -16,69 +29,61 @@ public static class WorkspaceSearch
             return [];
         }
 
+        var queryInitials = IsAsciiQuery(text) ? PinyinInitialService.ToInitials(text) : null;
         var matches = new List<SearchMatch>();
         foreach (var group in config.Groups)
         {
             foreach (var item in group.Items)
             {
-                if (TryScore(item, text, out var score))
+                var score = Score(item, text, queryInitials);
+                if (score > 0)
                 {
                     matches.Add(new SearchMatch(group, item, score));
                 }
             }
         }
 
-        // 优先级：名称前缀 > 拼音首字母前缀 > 名称包含 > 拼音首字母包含 > 路径/命令包含；
-        // 同级按使用频次降序，再按名称稳定排序。
+        // 精确名称 > 精确别名 > 前缀 > 拼音前缀 > 包含 > 拼音包含 > 路径/命令。
         return matches
             .OrderByDescending(match => match.Score)
             .ThenByDescending(match => match.Item.UseCount)
+            .ThenByDescending(match => match.Item.LastUsedUtc)
             .ThenBy(match => match.Item.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
     }
 
-    private static bool TryScore(LauncherItem item, string text, out int score)
+    private static int Score(LauncherItem item, string text, string? queryInitials)
     {
-        if (item.Name.StartsWith(text, StringComparison.OrdinalIgnoreCase))
+        if (item.DisplayName.Equals(text, StringComparison.OrdinalIgnoreCase) ||
+            item.Name.Equals(text, StringComparison.OrdinalIgnoreCase))
         {
-            score = 5;
-            return true;
+            return 7;
         }
 
-        // 查询本身是英文/数字时才尝试拼音首字母匹配，避免中文查询误触发。
-        var initials = IsAsciiQuery(text) ? PinyinInitialService.ToInitials(item.Name) : null;
-        var queryInitials = IsAsciiQuery(text) ? PinyinInitialService.ToInitials(text) : null;
-        if (initials is not null &&
-            queryInitials is not null &&
-            initials.StartsWith(queryInitials, StringComparison.Ordinal))
+        var best = ScoreLabel(item.Name, text, queryInitials);
+        foreach (var alias in SplitAliases(item.Aliases))
         {
-            score = 4;
-            return true;
+            if (alias.Equals(text, StringComparison.OrdinalIgnoreCase)) return 6;
+            best = Math.Max(best, ScoreLabel(alias, text, queryInitials));
         }
 
-        if (item.Name.Contains(text, StringComparison.OrdinalIgnoreCase))
-        {
-            score = 3;
-            return true;
-        }
+        if (best > 0) return best;
+        return item.Path.Contains(text, StringComparison.OrdinalIgnoreCase) ||
+               item.Command.Contains(text, StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+    }
 
-        if (initials is not null &&
-            queryInitials is not null &&
-            initials.Contains(queryInitials, StringComparison.Ordinal))
-        {
-            score = 2;
-            return true;
-        }
+    private static int ScoreLabel(string label, string text, string? queryInitials)
+    {
+        if (label.StartsWith(text, StringComparison.OrdinalIgnoreCase)) return 5;
 
-        if (item.Path.Contains(text, StringComparison.OrdinalIgnoreCase) ||
-            item.Command.Contains(text, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(queryInitials))
         {
-            score = 1;
-            return true;
+            var initials = PinyinInitialService.ToInitials(label);
+            if (initials.StartsWith(queryInitials, StringComparison.Ordinal)) return 4;
+            if (label.Contains(text, StringComparison.OrdinalIgnoreCase)) return 3;
+            return initials.Contains(queryInitials, StringComparison.Ordinal) ? 2 : 0;
         }
-
-        score = 0;
-        return false;
+        return label.Contains(text, StringComparison.OrdinalIgnoreCase) ? 3 : 0;
     }
 
     private static bool IsAsciiQuery(string text)

@@ -133,47 +133,77 @@ public sealed class SettingsWindowViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(CurrentOpacity));
     }
 
-    // 分类：6 类，按「视觉 → 布局 → 分组 → 交互 → 扩展 → 关于」排列。
-    // 其中「外观」「交互」「关于」各由两个面板拼接（见 SettingsWindow.ShowCategory）：
-    // 透明度并入外观（同属视觉），快捷键并入交互（同属操作习惯），缓存与性能并入关于（低频只读）。
+    // 从实际尺寸推断预设，避免额外保存可能与尺寸冲突的状态。
+    private sealed record Density(double Icon, double Width, double Height, double Font, double ColumnGap, double RowGap, double Padding)
+    {
+        public static Density From(Settings s) =>
+            new(s.IconSize, s.CardWidth, s.CardHeight, s.TextSize, s.ItemSpacing, s.RowSpacing, s.ContentPadding);
+
+        public void Apply(Settings s)
+        {
+            s.IconSize = Icon;
+            s.CardWidth = Width;
+            s.CardHeight = Height;
+            s.TextSize = Font;
+            s.ItemSpacing = ColumnGap;
+            s.RowSpacing = RowGap;
+            s.ContentPadding = Padding;
+        }
+    }
+
+    private static readonly Dictionary<string, Density> Densities = new()
+    {
+        ["compact"] = new(36, 92, 82, 12, 4, 4, 10),
+        ["standard"] = Density.From(new Settings()),
+        ["spacious"] = new(52, 128, 112, 14, 12, 12, 22),
+    };
+
+    public string CurrentDensity
+    {
+        get
+        {
+            var current = Density.From(Working);
+            foreach (var pair in Densities)
+                if (pair.Value == current) return pair.Key;
+            return "custom";
+        }
+    }
+
+    public void ApplyDensity(string preset) => Update(Densities[preset].Apply);
+
     private static IReadOnlyList<SettingsCategory> CreateCategories() =>
     [
+        new("general", "常规", "启动与快速访问", ["startWithWindows"]),
         new(
             "appearance",
-            "外观与主题",
-            "皮肤、强调色与透明材质",
+            "外观",
+            "皮肤、材质与动画",
             [
+                "followSystemTheme", "themeProfileId", "animationMode", "groupTransitionAnimation",
                 "theme", "themeProfile", "themeColors", "customThemes",
                 "opacity", "transparencyMode", "layeredOpacity", "wholeWindowOpacity",
             ]),
         new(
             "layout",
-            "布局与项目",
-            "排列方式、尺寸与信息密度",
+            "布局与分组",
+            "排列、密度与分组导航",
             [
                 "layoutMode", "iconSize", "cardWidth", "cardHeight", "cardSize", "textSize",
                 "itemSpacing", "rowSpacing", "contentPadding", "showShortcutBadge",
                 "showFullItemName", "showItemTitle",
+                "groupLayout", "groupLabelSize", "groupLabelFontSize", "groupNavigationWidth",
             ]),
         new(
-            "groups",
-            "分组标签",
-            "位置、切换方式与标签尺寸",
-            ["groupLayout", "groupSwitchMode", "groupLabelSize", "groupLabelFontSize", "groupNavigationWidth"]),
-        new(
             "interaction",
-            "交互",
-            "打开方式、动画与快捷键",
-            ["animationMode", "openItemsOnSingleClick", "hotkey", "startWithWindows"]),
-        new(
-            "extensions",
-            "扩展与 OCR",
-            "本地离线取字组件",
-            []),
+            "操作与快捷键",
+            "打开、切换与全局快捷键",
+            ["groupSwitchMode", "groupHoverDelayMs", "openItemsOnSingleClick", "hotkey", "screenshotHotkey"]),
+        new("capture", "截图与取字", "截图标注与离线文字识别", ["ocrEnabled", "ocrShowResultWindow"]),
+        new("data", "数据与维护", "备份、配置位置与缓存", []),
         new(
             "about",
             "关于",
-            "版本、缓存与开源信息",
+            "版本、更新与开源信息",
             []),
     ];
 
