@@ -7,12 +7,13 @@ namespace FlickD.Desktop.Views;
 
 public partial class EditItemWindow : Window
 {
-    public EditItemWindow(string name, string path, string title)
+    public EditItemWindow(string name, string path, string title, string? aliases = null)
     {
         InitializeComponent();
         Title = title;
         NameTextBox.Text = name;
         PathTextBox.Text = path;
+        AliasesTextBox.Text = aliases ?? string.Empty;
         Loaded += (_, _) =>
         {
             NameTextBox.Focus();
@@ -22,6 +23,8 @@ public partial class EditItemWindow : Window
 
     public string ItemName => NameTextBox.Text.Trim();
     public string ItemPath => PathTextBox.Text.Trim();
+    public string ItemAliases => string.Join(", ", WorkspaceSearch.SplitAliases(AliasesTextBox.Text)
+        .Distinct(StringComparer.OrdinalIgnoreCase));
 
     private void DialogHeader_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {

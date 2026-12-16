@@ -454,6 +454,8 @@ public sealed class ImportManifestService
                 Hotkey = item.Hotkey,
                 IsEnabled = item.IsEnabled,
                 UseCount = item.UseCount,
+                LastUsedUtc = item.LastUsedUtc,
+                Aliases = item.Aliases,
                 IconImage = item.IconImage,
             })),
         })),

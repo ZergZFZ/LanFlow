@@ -70,6 +70,13 @@ public sealed class LauncherItem : INotifyPropertyChanged
     [JsonPropertyName("useCount")]
     public long UseCount { get; set; }
 
+    [JsonPropertyName("lastUsedUtc")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? LastUsedUtc { get; set; }
+
+    [JsonPropertyName("aliases")]
+    public string Aliases { get; set; } = string.Empty;
+
     // 空名字兜底：历史数据或异常路径解析出的空 Name 不能让条目在界面上变成「无字图标」。
     [JsonIgnore]
     public string DisplayName

@@ -13,7 +13,7 @@
         Background="Transparent"
         AllowsTransparency="True"
         WindowStyle="None"
-        ResizeMode="NoResize">
+        PreviewKeyDown="Panel_PreviewKeyDown" ResizeMode="NoResize">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
         <ItemsPanelTemplate x:Key="VirtualizingWrapItemsPanel">
@@ -103,9 +103,12 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <!-- 磁贴：卡片化。默认 CardBrush 底 + 1px 细边，悬停抬升 1.5px（150ms），
-             选中态用强调色描边而非实心填充——实心填充会盖住图标导致对比度下降。
-             刻意不使用 DropShadowEffect：虚拟化面板下每个磁贴各挂一个阴影会明显拖慢滚动。 -->
+        <Style x:Key="PanelAction" TargetType="Button" BasedOn="{StaticResource TabButton}">
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Margin" Value="2,0" />
+            <Setter Property="Padding" Value="10,0" />
+            <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
+        </Style>
         <Style x:Key="LauncherTile" TargetType="ListBoxItem" BasedOn="{StaticResource LauncherItemContainerStyle}">
             <Setter Property="Width"
                     Value="{Binding DataContext.Settings.CardWidth, RelativeSource={RelativeSource AncestorType=ListBox}}" />
@@ -126,51 +129,17 @@
                                 BorderThickness="{TemplateBinding BorderThickness}"
                                 CornerRadius="{StaticResource Radius.Card}"
                                 SnapsToDevicePixels="True">
-                            <Border.RenderTransform>
-                                <TranslateTransform x:Name="TileLift" />
-                            </Border.RenderTransform>
-                            <ContentPresenter />
+                            <Grid>
+                                <ContentPresenter />
+                                <Border x:Name="SelectionRing" CornerRadius="{StaticResource Radius.Card}" IsHitTestVisible="False" BorderThickness="2" />
+                            </Grid>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="tile" Property="Background" Value="{DynamicResource ElevatedBrush}" />
-                                <!-- 阴影只挂在「当前悬停的那一张」上：同一时刻只有一个元素有 Effect，
-                                     不会像给所有磁贴挂阴影那样拖慢虚拟化滚动。 -->
-                                <Setter TargetName="tile" Property="Effect">
-                                    <Setter.Value>
-                                        <DropShadowEffect BlurRadius="12"
-                                                          Direction="270"
-                                                          Opacity="0.45"
-                                                          ShadowDepth="3"
-                                                          Color="{DynamicResource ShadowColor}" />
-                                    </Setter.Value>
-                                </Setter>
-                                <Trigger.EnterActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="TileLift"
-                                                             Storyboard.TargetProperty="Y"
-                                                             To="-1.5"
-                                                             Duration="{StaticResource Motion.Fast}" />
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.EnterActions>
-                                <Trigger.ExitActions>
-                                    <BeginStoryboard>
-                                        <Storyboard>
-                                            <DoubleAnimation Storyboard.TargetName="TileLift"
-                                                             Storyboard.TargetProperty="Y"
-                                                             To="0"
-                                                             Duration="{StaticResource Motion.Fast}" />
-                                        </Storyboard>
-                                    </BeginStoryboard>
-                                </Trigger.ExitActions>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
-                                <!-- 选中态只做「底色提亮一级」，不画强调色描边。
-                                     鼠标单击就会选中，而启动器里单击等于打开——留一圈蓝框会让人
-                                     以为这个应用还处于「已激活」状态，关掉面板回来还挂着，很突兀。
-                                     键盘光标同理：它只代表「回车会打开这一项」，不需要一圈报警色。 -->
+                                <Setter TargetName="SelectionRing" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
                                 <Setter TargetName="tile" Property="Background" Value="{DynamicResource ElevatedBrush}" />
                             </Trigger>
                         </ControlTemplate.Triggers>
@@ -378,7 +347,7 @@
                                Foreground="{DynamicResource TextTertiaryBrush}"
                                Text="{Binding Hotkey}" />
                 </Border>
-                <Button x:Name="ItemDeleteButton" Grid.Row="0" Tag="DeleteItem" Click="DeleteItem_Click" PreviewMouseDoubleClick="ItemDeleteButton_PreviewMouseDoubleClick" MouseEnter="DeleteButton_MouseEnter" MouseLeave="DeleteButton_MouseLeave" ToolTip="删除" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,0,0" Width="20" Height="20" FontSize="11" Foreground="{DynamicResource PrimaryOnAccentTextBrush}" Background="{DynamicResource DangerBrush}" Content="&#xE74D;"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource IconButton}"><Setter Property="Visibility" Value="Collapsed" /><Style.Triggers><DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=IsEditMode}" Value="True"><Setter Property="Visibility" Value="Visible" /></DataTrigger></Style.Triggers></Style></Button.Style></Button>
+                <Button x:Name="ItemDeleteButton" Grid.Row="0" Tag="DeleteItem" Click="DeleteItem_Click" PreviewMouseDoubleClick="ItemDeleteButton_PreviewMouseDoubleClick" MouseEnter="DeleteButton_MouseEnter" MouseLeave="DeleteButton_MouseLeave" ToolTip="移除启动项，不删除原文件" AutomationProperties.Name="移除启动项" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,0,0" Width="20" Height="20" FontSize="11" Foreground="{DynamicResource PrimaryOnAccentTextBrush}" Background="{DynamicResource DangerBrush}" Content="&#xE711;"><Button.Style><Style TargetType="Button" BasedOn="{StaticResource IconButton}"><Setter Property="Visibility" Value="Collapsed" /><Style.Triggers><DataTrigger Binding="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=IsEditMode}" Value="True"><Setter Property="Visibility" Value="Visible" /></DataTrigger></Style.Triggers></Style></Button.Style></Button>
             </Grid>
         </DataTemplate>
         <DataTemplate x:Key="CardItemTemplate">
@@ -434,7 +403,7 @@
                         Foreground="{DynamicResource PrimaryOnAccentTextBrush}"
                         Background="{DynamicResource DangerBrush}"
                         Content="&#xE74D;"
-                        ToolTip="删除"
+                        ToolTip="移除启动项，不删除原文件" AutomationProperties.Name="移除启动项"
                         Click="DeleteItem_Click"
                         PreviewMouseDoubleClick="ItemDeleteButton_PreviewMouseDoubleClick"
                         MouseEnter="DeleteButton_MouseEnter"
@@ -547,7 +516,7 @@
                                 </TextBlock.Style>
                             </TextBlock>
                             <TextBox x:Name="SearchBox" Grid.Column="1" Margin="9,0,9,0" Style="{StaticResource SearchInputStyle}" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" KeyDown="SearchBox_KeyDown" TextChanged="SearchBox_TextChanged" />
-                            <TextBlock Grid.Column="1" Margin="9,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextTertiaryBrush}" Text="搜索已管理项目…">
+                            <TextBlock x:Name="SearchPrompt" Grid.Column="1" Margin="9,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextTertiaryBrush}" Text="搜索所有分组 · 支持拼音首字母">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
                                         <Setter Property="Visibility" Value="Collapsed" />
@@ -560,6 +529,7 @@
                                 </TextBlock.Style>
                             </TextBlock>
                             <!-- 全局快捷键常驻提示：这是这个 app 最该被记住的一件事，不该只藏在设置页。 -->
+                            <Button x:Name="ClearQuery" Grid.Column="2" Visibility="Collapsed" Style="{StaticResource IconButton}" ToolTip="清空搜索 (Esc)" AutomationProperties.Name="清空搜索" Click="ClearQuery_Click" Content="&#xE711;" />
                             <Border Grid.Column="2"
                                     Margin="0,0,10,0"
                                     Padding="5,1"
@@ -570,6 +540,9 @@
                                 <Border.Style>
                                     <Style TargetType="Border">
                                         <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Visibility, ElementName=ClearQuery}" Value="Visible">
+                                                <Setter Property="Visibility" Value="Collapsed" />
+                                            </DataTrigger>
                                             <DataTrigger Binding="{Binding Settings.Hotkey}" Value="">
                                                 <Setter Property="Visibility" Value="Collapsed" />
                                             </DataTrigger>
@@ -609,7 +582,7 @@
                     PreviewMouseRightButtonDown="GroupNavigation_PreviewMouseRightButtonDown" />
                 <Border x:Name="GroupSeparator" Grid.Row="2" Grid.Column="1" Margin="5,12,5,0" Background="{DynamicResource HairlineBrush}" CornerRadius="1" />
 
-                <Grid x:Name="ItemListHost" Grid.Row="2" Grid.Column="2" Margin="0,4,0,0">
+                <Grid x:Name="ItemListHost" Grid.Row="2" Grid.Column="2" Margin="0,4,0,0" AllowDrop="True" DragOver="ItemList_DragOver" DragLeave="Panel_DragLeave" Drop="ItemList_Drop">
                     <Grid.RenderTransform>
                         <TranslateTransform />
                     </Grid.RenderTransform>
@@ -627,14 +600,23 @@
                              ItemContainerStyle="{StaticResource LauncherTile}"
                              ItemTemplate="{StaticResource TileItemTemplate}"
                              AllowDrop="True"
-                             DragOver="ItemList_DragOver"
-                             Drop="ItemList_Drop"
                              PreviewKeyDown="ItemList_PreviewKeyDown"
                              SelectionChanged="ItemList_SelectionChanged"
                              PreviewMouseMove="ItemList_PreviewMouseMove"
                              PreviewMouseLeftButtonUp="ItemList_PreviewMouseLeftButtonUp"
                              MouseDoubleClick="ItemList_MouseDoubleClick"
                              PreviewMouseLeftButtonDown="ItemList_PreviewMouseLeftButtonDown" />
+                    <StackPanel x:Name="EmptyPanel" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+                        <TextBlock x:Name="EmptyIcon" HorizontalAlignment="Center" FontFamily="Segoe MDL2 Assets" FontSize="26" Foreground="{DynamicResource TextTertiaryBrush}" />
+                        <TextBlock x:Name="EmptyTitle" Margin="0,12,0,0" HorizontalAlignment="Center" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource PrimaryTextBrush}" />
+                        <TextBlock x:Name="EmptyGroupHint" Margin="0,6,0,12" FontSize="12" Foreground="{DynamicResource SecondaryTextBrush}" Text="拖入应用、文件或文件夹，添加快捷入口" TextAlignment="Center" TextWrapping="Wrap" />
+                        <TextBlock x:Name="EmptySearchHint" Margin="0,6,0,12" FontSize="12" Foreground="{DynamicResource SecondaryTextBrush}" Text="换个关键词，或按 Esc 返回分组" TextAlignment="Center" TextWrapping="Wrap" />
+                        <WrapPanel x:Name="EmptyActions" HorizontalAlignment="Center">
+                            <Button Style="{StaticResource PanelAction}" Background="{DynamicResource AccentSoftBrush}" Content="＋ 添加项目" Click="AddMenu_Click" />
+                            <Button Style="{StaticResource PanelAction}" Content="导入清单" Click="ImportManifest_Click" />
+                        </WrapPanel>
+                    </StackPanel>
+                    <Border x:Name="DropOutline" Visibility="Collapsed" IsHitTestVisible="False" BorderBrush="{DynamicResource DragIndicatorBrush}" BorderThickness="2" CornerRadius="10" />
                 </Grid>
             </Grid>
 
@@ -644,15 +626,13 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextTertiaryBrush}" Text="{Binding StatusText}" />
+                    <TextBlock x:Name="PanelStatus" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource SecondaryTextBrush}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
-                        <TextBlock x:Name="EditHint" Margin="0,0,12,0" VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource WarningBrush}" Visibility="Collapsed" Text="编辑中" />
-                        <Button Style="{StaticResource IconButton}" Click="ToggleEditMode_Click" ToolTip="编辑页面">&#xE70F;</Button>
-                        <Button Style="{StaticResource IconButton}" Click="ImportManifest_Click" ToolTip="导入清单">&#xE8B5;</Button>
-                        <Button Style="{StaticResource IconButton}" Click="AddGroup_Click" ToolTip="新建分组">&#xE710;</Button>
-                        <!-- 竖分隔：编辑/导入/新建 是高频编辑动作，设置是低频偏好，权重必须分开 -->
-                        <Border Width="1" Height="16" Margin="6,0" VerticalAlignment="Center" Background="{DynamicResource DividerBrush}" />
-                        <Button Style="{StaticResource IconButton}" Click="OpenSettings_Click" ToolTip="系统设置">&#xE713;</Button>
+                        <Button x:Name="UndoRemoval" Visibility="Collapsed" Style="{StaticResource PanelAction}" Content="撤销移除" Click="UndoRemoval_Click" />
+                        <Button x:Name="AddEntry" Style="{StaticResource PanelAction}" Content="＋ 添加" Click="AddMenu_Click" />
+                        <Button x:Name="EditToggle" Style="{StaticResource PanelAction}" Content="整理" Click="ToggleEditMode_Click" />
+                        <Button Style="{StaticResource IconButton}" Click="MoreMenu_Click" ToolTip="更多" AutomationProperties.Name="更多">&#xE712;</Button>
+                        <Button Style="{StaticResource IconButton}" Click="OpenSettings_Click" ToolTip="设置" AutomationProperties.Name="设置">&#xE713;</Button>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -679,47 +659,10 @@
                     </ControlTemplate>
                 </Thumb.Template>
             </Thumb>
-            <StackPanel x:Name="EmptyPanel" Grid.RowSpan="2" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" Visibility="Collapsed">
-                <Border Width="64" Height="64" HorizontalAlignment="Center" CornerRadius="32" Background="{DynamicResource WellBrush}">
-                    <TextBlock x:Name="EmptyIcon"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center"
-                               FontFamily="Segoe MDL2 Assets"
-                               FontSize="24"
-                               Foreground="{DynamicResource TextTertiaryBrush}"
-                               Text="&#xE838;" />
-                </Border>
-                <TextBlock x:Name="EmptyTitle"
-                           Margin="0,14,0,0"
-                           HorizontalAlignment="Center"
-                           FontSize="14"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource SecondaryTextBrush}"
-                           Text="这个分组还是空的" />
-                <TextBlock x:Name="EmptyGroupHint"
-                           Margin="0,6,0,0"
-                           MaxWidth="320"
-                           HorizontalAlignment="Center"
-                           FontSize="12"
-                           Foreground="{DynamicResource TextTertiaryBrush}"
-                           Text="把常用的快捷方式拖进来，或在编辑模式下右键新建。"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap" />
-                <TextBlock x:Name="EmptySearchHint"
-                           Margin="0,6,0,0"
-                           MaxWidth="320"
-                           HorizontalAlignment="Center"
-                           FontSize="12"
-                           Foreground="{DynamicResource TextTertiaryBrush}"
-                           Text="换个关键词试试，或按 Esc 清空搜索回到分组视图。"
-                           TextAlignment="Center"
-                           TextWrapping="Wrap"
-                           Visibility="Collapsed" />
-            </StackPanel>
             </Grid>
         </Border>
         <Grid x:Name="FeedbackRoot" Panel.ZIndex="10">
-            <Grid x:Name="NewGroupOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{DynamicResource ModalScrimBrush}">
+            <Grid x:Name="NewGroupOverlay" KeyboardNavigation.TabNavigation="Cycle" Grid.RowSpan="2" Visibility="Collapsed" Background="{DynamicResource ModalScrimBrush}">
                 <Border Width="360" Padding="22" HorizontalAlignment="Center" VerticalAlignment="Center" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="12">
                     <Border.Effect>
                         <DropShadowEffect BlurRadius="16" ShadowDepth="0" Opacity="0.4" Color="{DynamicResource ShadowColor}" />

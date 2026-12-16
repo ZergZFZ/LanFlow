@@ -17,6 +17,10 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="12" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="18" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="12" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="22" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
@@ -38,7 +42,9 @@
                 <Button DockPanel.Dock="Right" Margin="10,0,0,0" Click="Browse_Click" Content="浏览…" />
                 <TextBox x:Name="PathTextBox" />
             </DockPanel>
-            <StackPanel Grid.Row="10" HorizontalAlignment="Right" Orientation="Horizontal">
+            <TextBlock Grid.Row="10" Style="{StaticResource DialogFieldLabelStyle}" Text="搜索别名（可选，用逗号分隔，例如：vsc、代码、编辑器）" TextWrapping="Wrap" />
+            <TextBox x:Name="AliasesTextBox" Grid.Row="12" AutomationProperties.Name="搜索别名" />
+            <StackPanel Grid.Row="14" HorizontalAlignment="Right" Orientation="Horizontal">
                 <Button MinWidth="72" IsCancel="True" Content="取消" />
                 <Button MinWidth="72" Margin="10,0,0,0" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="Confirm_Click" Content="保存" />
             </StackPanel>
