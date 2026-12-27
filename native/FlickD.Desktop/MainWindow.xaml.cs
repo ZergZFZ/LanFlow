@@ -65,9 +65,9 @@ public partial class MainWindow : System.Windows.Window
     private string? _lastSelectedItemId;
     private string? _configLoadWarning;
     private bool _configLoadWarningShown;
+    private Task<string?>? _legacyShortcutScan;
     private bool _legacyShortcutNoticeShown;
-    private int _initialItemRealizationAttempt;
-    private bool _initialItemRealizationCompleted;
+    private int _realizationGeneration;
     private sealed record ViewStateSnapshot(
         string? SelectedItemId,
         string? FocusedItemId,
@@ -167,15 +167,13 @@ public partial class MainWindow : System.Windows.Window
             if (IsVisible)
             {
                 ShowConfigLoadWarningOnce();
-                ShowLegacyShortcutNoticeOnce();
+                _ = ShowLegacyShortcutNoticeOnceAsync();
                 _ = LoadVisibleIconsAsync();
-                // 开机自启（--silent）时窗口先 EnsureHandle() 再隐藏，首项实现补偿会在
-                // 视口无效的隐藏期提前完成；呼出窗口时若生成器仍卡死，这里重新武装
-                // 补偿做一次自愈（见 ScheduleInitialItemRealizationAttempt）。
-                EnsureContentRealizedAfterShow();
+                ScheduleInitialItemRealization();
             }
             else
             {
+                _realizationGeneration++;
                 _iconCoordinator.CancelPending();
             }
         };
@@ -183,7 +181,7 @@ public partial class MainWindow : System.Windows.Window
 
         SourceInitialized += (_, _) =>
         {
-            if (PresentationSource.FromVisual(this) is HwndSource hwndSource)
+            if (HwndSource.FromHwnd(new WindowInteropHelper(this).Handle) is { } hwndSource)
             {
                 hwndSource.AddHook(WndProc);
             }
@@ -367,24 +365,38 @@ public partial class MainWindow : System.Windows.Window
 
     // 更名后旧快捷方式（仍指向 LanFlow.exe）只提示一次：2.1.0 移除兼容壳后这些固定项会失效。
     // 与配置损坏提示一致，推迟到窗口首次可见时再做，避免打断静默自启。
-    private void ShowLegacyShortcutNoticeOnce()
+    private async Task ShowLegacyShortcutNoticeOnceAsync()
     {
         if (_legacyShortcutNoticeShown)
         {
             return;
         }
 
-        _legacyShortcutNoticeShown = true;
-        string? notice = LegacyShortcutAdvisor.TryCreateNotice(_shortcutService);
+        // ShellLink.Resolve 可能等待离线目标；不得在 Show 的调用栈上枚举开始菜单。
+        _legacyShortcutScan ??= LegacyShortcutAdvisor.ScanAsync(_shortcutService);
+        string? notice;
+        try
+        {
+            notice = await _legacyShortcutScan;
+        }
+        catch (Exception ex)
+        {
+            _legacyShortcutNoticeShown = true;
+            App.WriteDiagnosticLog($"startup:shortcut-scan-failed;type={ex.GetType().Name}");
+            return;
+        }
         if (notice is null)
         {
+            _legacyShortcutNoticeShown = true;
             return;
         }
 
-        // 延迟到窗口显示完成后再弹，避免阻塞首次呈现
-        Dispatcher.BeginInvoke(
-            new Action(() => MessageBox.Show(this, notice, "FlickD", MessageBoxButton.OK, MessageBoxImage.Information)),
-            DispatcherPriority.ApplicationIdle);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (_legacyShortcutNoticeShown || _isClosed || !IsVisible) return;
+            _legacyShortcutNoticeShown = true;
+            MessageBox.Show(this, notice, "FlickD", MessageBoxButton.OK, MessageBoxImage.Information);
+        }, DispatcherPriority.ApplicationIdle);
     }
 
     private async void MainWindow_Closed(object? sender, EventArgs e)
@@ -419,10 +431,15 @@ public partial class MainWindow : System.Windows.Window
 
     private void ShowFromHotkey()
     {
-        Show();
-        WindowState = WindowState.Normal;
-        Activate();
-        FocusSearch();
+        if (!_isClosed && Application.Current is App app) app.ShowMainWindow();
+    }
+
+    private bool _beingReplaced;
+
+    internal void CloseForReplacement()
+    {
+        _beingReplaced = true;
+        Close();
     }
 
     // 托盘快捷动作：暂停/恢复全局快捷键。返回切换后的状态文案。
@@ -623,7 +640,7 @@ public partial class MainWindow : System.Windows.Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        if (IsExiting())
+        if (_beingReplaced || IsExiting())
         {
             base.OnClosing(e);
             return;
@@ -1314,81 +1331,53 @@ public partial class MainWindow : System.Windows.Window
 
     private void ScheduleInitialItemRealization()
     {
-        _initialItemRealizationAttempt = 0;
-        _initialItemRealizationCompleted = false;
-        ScheduleInitialItemRealizationAttempt();
+        if (!_isClosed && IsVisible && ItemList.IsLoaded)
+            CheckItemRealization(++_realizationGeneration);
     }
 
-    private void ScheduleInitialItemRealizationAttempt()
+    private async void CheckItemRealization(int generation)
     {
-        Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, () =>
+        // 先让 WPF 完成布局，再验证真实容器。隐藏或重复呼出时旧检查自动失效。
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        for (int attempt = 1; attempt <= 5; attempt++)
         {
-            if (_isClosed || !ItemList.IsLoaded || _initialItemRealizationCompleted)
-            {
+            if (_isClosed || generation != _realizationGeneration || !IsVisible || !ItemList.IsLoaded)
                 return;
-            }
-
-            // 窗口不可见（静默自启的隐藏句柄阶段）时视口尺寸无效，此时测量/生成
-            // 补偿不会生效，反而会白消耗尝试次数并提前标记完成。隐藏期间直接停表，
-            // IsVisibleChanged(true) 会重新武装补偿（自愈入口）。
-            if (!IsVisible)
-            {
-                return;
-            }
-
-            _initialItemRealizationAttempt++;
-            if (_viewModel.SelectedGroup is { } group && !ReferenceEquals(GroupNavigation.SelectedItem, group))
-            {
-                GroupNavigation.SelectedItem = group;
-            }
-
+            if (_viewModel.VisibleItems.Count == 0) return;
             AttachVirtualizingPanel();
+            if (HasVisibleContainer(ItemList))
+            {
+                if (attempt > 1) App.WriteDiagnosticLog($"startup:content-recovered;attempt={attempt}");
+                return;
+            }
+
+            App.WriteDiagnosticLog($"startup:content-recovery;attempt={attempt};items={ItemList.Items.Count};width={ItemList.ActualWidth};height={ItemList.ActualHeight}");
+            if (attempt == 5) return;
             ItemList.GetBindingExpression(ItemsControl.ItemsSourceProperty)?.UpdateTarget();
-            _viewModel.RefreshVisibleItems();
+            if (attempt == 3 && ItemList.ActualWidth > 0 && ItemList.ActualHeight > 0)
+                ItemList.Items.Refresh();
             ItemList.InvalidateMeasure();
             ItemList.InvalidateArrange();
             _wrapPanel?.InvalidateMeasure();
             _wrapPanel?.InvalidateArrange();
-
-            var itemCount = ItemList.Items.Count;
-            var realizedCount = _wrapPanel?.RealizedIndices.Count ?? 0;
-            var generatorStatus = ItemList.ItemContainerGenerator.Status;
-            App.WriteDiagnosticLog($"startup:item-realization;attempt={_initialItemRealizationAttempt};items={itemCount};realized={realizedCount};status={generatorStatus}");
-
-            if (itemCount == 0 || realizedCount > 0 || _initialItemRealizationAttempt >= 4)
-            {
-                _initialItemRealizationCompleted = true;
-                _ = LoadVisibleIconsAsync();
-                return;
-            }
-
-            ScheduleInitialItemRealizationAttempt();
-        });
+            await Task.Delay(50 << (attempt - 1));
+        }
     }
 
-    /// <summary>
-    /// 内容空白自愈：窗口可见但首项仍未实现时重新武装补偿。正常启动时已完成，
-    /// 调用是幂等空操作；仅静默自启后呼出且生成器卡死的场景会真正重跑。
-    /// </summary>
-    private void EnsureContentRealizedAfterShow()
+    internal static bool HasVisibleContainer(ListBox list)
     {
-        if (_isClosed || !ItemList.IsLoaded || !IsVisible)
+        if (list.ActualWidth <= 0 || list.ActualHeight <= 0) return false;
+        var viewport = new Rect(list.RenderSize);
+        var panel = FindVisualChild<VirtualizingPanel>(list);
+        if (panel is null) return false;
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(panel); i++)
         {
-            return;
+            if (VisualTreeHelper.GetChild(panel, i) is ListBoxItem { IsVisible: true, ActualWidth: > 0, ActualHeight: > 0 } item &&
+                list.ItemContainerGenerator.IndexFromContainer(item) >= 0 &&
+                item.TransformToAncestor(list).TransformBounds(new Rect(item.RenderSize)).IntersectsWith(viewport))
+                return true;
         }
-
-        AttachVirtualizingPanel();
-        var itemCount = ItemList.Items.Count;
-        var realizedCount = _wrapPanel?.RealizedIndices.Count ?? 0;
-        if (itemCount == 0 || realizedCount > 0)
-        {
-            return;
-        }
-
-        App.WriteDiagnosticLog("startup:content-recovery;trigger=visible-changed");
-        _initialItemRealizationCompleted = false;
-        _initialItemRealizationAttempt = 0;
-        ScheduleInitialItemRealizationAttempt();
+        return false;
     }
 
     private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject

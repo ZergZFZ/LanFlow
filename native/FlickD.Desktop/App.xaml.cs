@@ -285,14 +285,14 @@ public partial class App : Application
         Shutdown();
     }
 
-    private void ShowMainWindow()
+    internal void ShowMainWindow()
     {
-        if (MainWindow is null)
+        if (IsExiting || MainWindow is not MainWindow window)
         {
             return;
         }
 
-        MainWindow.Show();
+        if (!window.IsVisible && !ShowMainWindowSafe(window)) return;
         MainWindow.WindowState = WindowState.Normal;
         MainWindow.Activate();
         MainWindow.Focus();
@@ -360,13 +360,13 @@ public partial class App : Application
 
     // 首次显示主窗口：规避 “根 Visual 不能具有父级” 的偶发时序竞争。
     // 若 Show 失败，重建窗口重试一次；仍失败则记录日志并退出，避免僵尸进程。
-    private void ShowMainWindowSafe(MainWindow mainWindow)
+    private bool ShowMainWindowSafe(MainWindow mainWindow)
     {
         try
         {
             mainWindow.Show();
             WriteDiagnosticLog("startup:window-shown");
-            return;
+            return true;
         }
         catch (Exception ex) when (IsRootVisualParentError(ex))
         {
@@ -381,17 +381,19 @@ public partial class App : Application
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             Shutdown();
-            return;
+            return false;
         }
 
         // 罕见：根 Visual 已被误挂载，重建窗口重试一次。
         // 必须沿用启动时解析的配置目录——无参构造会回退默认目录，导致用户配置"丢失"。
         try
         {
+            mainWindow.CloseForReplacement();
             var fresh = new MainWindow(_startupConfigLocation ?? new ConfigLocationService().Resolve());
             MainWindow = fresh;
             fresh.Show();
             WriteDiagnosticLog("startup:window-shown-retry");
+            return true;
         }
         catch (Exception ex)
         {
@@ -402,6 +404,7 @@ public partial class App : Application
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             Shutdown();
+            return false;
         }
     }
 
