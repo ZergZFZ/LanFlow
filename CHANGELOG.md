@@ -4,6 +4,12 @@
 > 版本号与 `native/FlickD.Desktop/FlickD.Desktop.csproj` 中的 `Version` / `AssemblyVersion` / `FileVersion` 保持一致。
 > 发布闸门与资产命名规范见 `docs/ARCHITECTURE.md` §6。
 
+## [2.5.2] - 2026-12-27
+
+- 修复开机自启后首次显示主面板时可能出现的白屏布局问题。
+- 修复从系统托盘或全局热键唤起主面板时的窗口激活流程。
+- 将旧快捷方式扫描移到后台 STA 线程，避免阻塞界面。
+
 ## [2.5.1] - 2026-12-16
 
 - 主面板增加统一添加入口、整理模式、移除撤销和拖拽反馈。
