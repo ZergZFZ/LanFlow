@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 
 namespace FlickD.Desktop.Services;
 
@@ -113,6 +114,24 @@ public static class LegacyShortcutAdvisor
     /// </summary>
     public static string? TryCreateNotice(IShortcutTargetResolver resolver) =>
         TryCreateNotice(resolver, GetShortcutDirectories(), MarkerPath);
+
+    // Shell COM 对象仅在独立 STA 上创建、使用，不占用界面线程或图标队列。
+    internal static Task<string?> ScanAsync(IShortcutTargetResolver resolver,
+        IEnumerable<string>? directories = null, string? markerPath = null)
+    {
+        var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var worker = new System.Threading.Thread(() =>
+        {
+            try
+            {
+                result.SetResult(TryCreateNotice(resolver, directories ?? GetShortcutDirectories(), markerPath ?? MarkerPath));
+            }
+            catch (Exception ex) { result.SetException(ex); }
+        }) { IsBackground = true, Name = "LegacyShortcutScan" };
+        worker.SetApartmentState(System.Threading.ApartmentState.STA);
+        worker.Start();
+        return result.Task;
+    }
 
     internal static string? TryCreateNotice(
         IShortcutTargetResolver resolver,

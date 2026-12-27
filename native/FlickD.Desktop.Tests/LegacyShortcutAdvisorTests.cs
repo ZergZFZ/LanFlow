@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using FlickD.Desktop.Services;
 using Xunit;
 
@@ -100,6 +102,33 @@ public sealed class LegacyShortcutAdvisorTests : IDisposable
 
         Assert.Null(notice);
         Assert.False(File.Exists(markerPath));
+    }
+
+    [Fact]
+    public async Task ScanAsync_UsesSeparateBackgroundStaForShellResolution()
+    {
+        CreateShortcut("a.lnk");
+        var resolver = new ThreadRecordingResolver();
+        var caller = Thread.CurrentThread;
+        var notice = await LegacyShortcutAdvisor.ScanAsync(resolver, [_shortcutDirectory], Path.Combine(_rootDirectory, "flag"));
+        Assert.NotNull(notice);
+        Assert.NotSame(caller, resolver.Worker);
+        Assert.True(resolver.Background);
+        Assert.Equal(ApartmentState.STA, resolver.Apartment);
+    }
+
+    private sealed class ThreadRecordingResolver : IShortcutTargetResolver
+    {
+        public Thread? Worker;
+        public bool Background;
+        public ApartmentState Apartment;
+        public string ResolveTargetPath(string path)
+        {
+            Worker = Thread.CurrentThread;
+            Background = Worker.IsBackground;
+            Apartment = Worker.GetApartmentState();
+            return @"C:\Legacy\LanFlow.exe";
+        }
     }
 
     private string CreateShortcut(string fileName)
