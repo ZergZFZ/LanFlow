@@ -28,6 +28,56 @@ public class SequenceTriggerHostTests
     }
 
     [Fact]
+    public void ReinstallRestoresBothBindingsAfterSourceSilentlyStopsDelivering()
+    {
+        var source = new FakeKeyboardSource();
+        using var host = new SequenceTriggerHost(source, static action => action());
+        var main = 0;
+        var screenshot = 0;
+        const int vkLeftShift = 0xA0, vkLeftAlt = 0xA4;
+        host.SetBinding("main", Parse("Shift,Shift"), () => main++);
+        host.SetBinding("screenshot", Parse("Alt,Alt"), () => screenshot++);
+        Assert.True(host.TryInstall(out _));
+
+        Tap(source, vkLeftShift, 0);
+        source.Stop(); // Windows may remove a hook without notifying its owner.
+        Tap(source, vkLeftAlt, 30);
+        Tap(source, vkLeftAlt, 60);
+        Assert.True(host.IsBindingActive("screenshot"));
+        Assert.Equal(0, screenshot);
+
+        Assert.True(host.RestartIfBound(out _));
+        Assert.Equal(2, source.StartCount);
+        Tap(source, vkLeftShift, 100);
+        Assert.Equal(0, main); // partial matches before restart are discarded
+        Tap(source, vkLeftShift, 200);
+        Tap(source, vkLeftAlt, 300);
+        Tap(source, vkLeftAlt, 400);
+        Assert.Equal(1, main);
+        Assert.Equal(1, screenshot);
+    }
+
+    [Fact]
+    public void ReinstallPreservesBindingsAndPauseStateEvenAfterInstallFailure()
+    {
+        var source = new FakeKeyboardSource();
+        using var host = new SequenceTriggerHost(source, static action => action());
+        host.SetBinding("main", Parse("Shift,Shift"), () => throw new InvalidOperationException());
+        host.SetBinding("screenshot", Parse("Alt,Alt"), () => { });
+        Assert.True(host.TryInstall(out _));
+        host.SetBindingEnabled("main", false);
+        source.StartError = 5;
+        Assert.False(host.RestartIfBound(out var error));
+        Assert.Equal(5, error);
+        Assert.False(host.IsBindingActive("screenshot"));
+
+        source.StartError = 0;
+        Assert.True(host.RestartIfBound(out _));
+        Assert.True(host.IsBindingActive("screenshot"));
+        Assert.False(host.IsBindingActive("main"));
+    }
+
+    [Fact]
     public void TwoKeySequence_TriggersBoundAction()
     {
         var source = new FakeKeyboardSource();
@@ -145,19 +195,23 @@ public class SequenceTriggerHostTests
         public event Action<KeyboardEvent>? KeyEvent;
 
         public bool Started { get; private set; }
+        public int StartCount { get; private set; }
+        public int StartError { get; set; }
 
         public bool TryStart(out int errorCode)
         {
-            Started = true;
-            errorCode = 0;
-            return true;
+            StartCount++;
+            errorCode = StartError;
+            return Started = errorCode == 0;
         }
 
         public void Stop() => Started = false;
 
         public void Dispose() => KeyEvent = null;
 
-        public void Raise(int virtualKey, bool isDown, long timestamp, bool injected = false) =>
-            KeyEvent?.Invoke(new KeyboardEvent(virtualKey, isDown, injected, timestamp));
+        public void Raise(int virtualKey, bool isDown, long timestamp, bool injected = false)
+        {
+            if (Started) KeyEvent?.Invoke(new KeyboardEvent(virtualKey, isDown, injected, timestamp));
+        }
     }
 }
