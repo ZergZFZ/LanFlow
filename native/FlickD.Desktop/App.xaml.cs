@@ -293,14 +293,8 @@ public partial class App : Application
         }
 
         if (!window.IsVisible && !ShowMainWindowSafe(window)) return;
-        MainWindow.WindowState = WindowState.Normal;
-        MainWindow.Activate();
-        MainWindow.Focus();
-
-        if (MainWindow is MainWindow mw)
-        {
-            mw.FocusSearch();
-        }
+        // ShowMainWindowSafe 可能已替换窗口。不要在旧 HWND 上激活或聚焦。
+        if (MainWindow is MainWindow current) current.RaiseFromUserRequest();
     }
 
     private void ReRegisterHotkeyFromTray()
@@ -313,11 +307,11 @@ public partial class App : Application
 
         if (mainWindow.ReRegisterHotkey())
         {
-            _trayIcon?.ShowBalloonTip(3000, "FlickD", $"快捷键 {mainWindow.CurrentHotkey} 注册成功", Forms.ToolTipIcon.Info);
+            _trayIcon?.ShowBalloonTip(3000, "FlickD", "启动器与截图快捷键已注册", Forms.ToolTipIcon.Info);
         }
         else
         {
-            _trayIcon?.ShowBalloonTip(3000, "FlickD", $"快捷键 {mainWindow.CurrentHotkey} 注册失败，可能被其他程序占用", Forms.ToolTipIcon.Warning);
+            _trayIcon?.ShowBalloonTip(3000, "FlickD", "部分或全部快捷键注册失败，请检查快捷键设置。", Forms.ToolTipIcon.Warning);
         }
     }
 

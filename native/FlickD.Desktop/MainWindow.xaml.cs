@@ -190,14 +190,24 @@ public partial class MainWindow : System.Windows.Window
 
             RegisterHotkeyWithRetry();
 
-            if (!_screenshotHotkeyService.Register(this, ShowScreenshotCrop, _viewModel.Settings.ScreenshotHotkey))
-            {
-                _viewModel.StatusText = $"截图快捷键 {TriggerGestureText.Describe(_viewModel.Settings.ScreenshotHotkey)} 注册失败";
-            }
+            RegisterScreenshotHotkey();
         };
         SystemEvents.SessionSwitch += OnSessionSwitch;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         Closed += MainWindow_Closed;
+    }
+
+    private bool RegisterScreenshotHotkey()
+    {
+        if (_screenshotHotkeyService.Register(this, ShowScreenshotCrop, _viewModel.Settings.ScreenshotHotkey))
+        {
+            LogHotkeyDiagnostic("screenshot-registered");
+            return true;
+        }
+
+        LogHotkeyDiagnostic($"screenshot-register-failed:kind={_screenshotHotkeyService.LastFailureKind}:error={_screenshotHotkeyService.LastErrorCode}");
+        _viewModel.StatusText = $"截图快捷键 {TriggerGestureText.Describe(_viewModel.Settings.ScreenshotHotkey)} 注册失败";
+        return false;
     }
 
     // 开机自启阶段系统可能尚未就绪或热键被临时占用，注册失败后延迟重试；
@@ -434,6 +444,62 @@ public partial class MainWindow : System.Windows.Window
         if (!_isClosed && Application.Current is App app) app.ShowMainWindow();
     }
 
+    internal void RaiseFromUserRequest()
+    {
+        if (_isClosed) return;
+        _inactiveRaiseMonitor?.Stop();
+
+        // 模态操作期间不要恢复或聚焦启动器本身；若 Windows 保存了活动的所属对话框，呼出它。
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (WindowForeground.TryRaiseOwnedPopup(hwnd)) return;
+        if (_isModalOperationActive || !IsEnabled || _cropWindow is not null || !WindowForeground.IsEnabled(hwnd)) return;
+
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        var result = WindowForeground.Raise(hwnd,
+            WindowForeground.GetForeground,
+            Activate,
+            () => WindowForeground.RaiseInZOrder(hwnd, Topmost),
+            FocusSearch,
+            previous => WindowForeground.TryActivate(hwnd, previous));
+        App.WriteDiagnosticLog("launcher:raise;result=" + result);
+        if (result is "z-order-raised" or "z-order-restore-failed" or "topmost-raised" or "promotion-failed-top-raised")
+            WatchInactiveRaise(hwnd);
+    }
+
+    private DispatcherTimer? _inactiveRaiseMonitor;
+
+    private void WatchInactiveRaise(IntPtr hwnd)
+    {
+        if (!IsVisible || IsActive || KeepPanelOpen) return;
+        var external = WindowForeground.GetForeground();
+        // Only poll while an explicitly raised, inactive panel is temporarily visible. No hook,
+        // keyboard state, input log, focus retry or external window metadata is needed.
+        var previousButtons = WindowForeground.GetPointerButtons();
+        var deadline = Environment.TickCount64 + 10_000;
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(30) };
+        _inactiveRaiseMonitor = timer;
+        timer.Tick += (_, _) =>
+        {
+            var foreground = WindowForeground.GetForeground();
+            if (_isClosed || !IsVisible || IsActive || foreground == hwnd || KeepPanelOpen || IsExiting() ||
+                _openContextMenus > 0 || _isContextMenuActivationPending)
+            {
+                timer.Stop();
+                return;
+            }
+
+            var buttons = WindowForeground.GetPointerButtons();
+            bool outsidePress = (buttons & ~previousButtons) != 0 && WindowForeground.IsPointerOutside(hwnd);
+            previousButtons = buttons;
+            if (outsidePress || (foreground != IntPtr.Zero && foreground != external) || Environment.TickCount64 >= deadline)
+            {
+                timer.Stop();
+                Hide();
+            }
+        };
+        timer.Start();
+    }
+
     private bool _beingReplaced;
 
     internal void CloseForReplacement()
@@ -469,12 +535,16 @@ public partial class MainWindow : System.Windows.Window
 
     public bool ReRegisterHotkey()
     {
+        if (!_sequenceTriggerHost.RestartIfBound(out var error))
+            LogHotkeyDiagnostic($"sequence-reinstall-failed:error={error}");
         var hotkey = _viewModel.Settings.Hotkey;
-        if (_hotkeyService.TryRegister(hotkey))
+        var mainRegistered = _hotkeyService.TryRegister(hotkey);
+        var screenshotRegistered = _screenshotHotkeyService.IsRegistered || RegisterScreenshotHotkey();
+        if (mainRegistered)
         {
             StopHotkeyRetryLoop();
-            _viewModel.StatusText = $"全局快捷键 {TriggerGestureText.Describe(hotkey)} 注册成功";
-            return true;
+            if (screenshotRegistered) _viewModel.StatusText = "启动器与截图快捷键已注册";
+            return screenshotRegistered;
         }
 
         _viewModel.StatusText = $"全局快捷键 {TriggerGestureText.Describe(hotkey)} 注册失败，可能被其他程序占用";
@@ -556,7 +626,8 @@ public partial class MainWindow : System.Windows.Window
             return IntPtr.Zero;
         }
 
-        if (msg != wmNcHitTest || WindowState == WindowState.Maximized)
+        // EnsureHandle 可以在视觉树尚未连接时触发本地消息；PointFromScreen 此时不可用。
+        if (msg != wmNcHitTest || !IsVisible || PresentationSource.FromVisual(this) is null || WindowState == WindowState.Maximized)
         {
             return IntPtr.Zero;
         }

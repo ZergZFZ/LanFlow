@@ -15,6 +15,7 @@ public sealed class SequenceTriggerHost : IDisposable
     private readonly Action<Action> _dispatch;
     private readonly KeyboardStrokeDetector _detector = new();
     private readonly List<Binding> _bindings = [];
+    private readonly object _matchGate = new();
     private bool _started;
     private bool _suspended;
     private bool _disposed;
@@ -59,39 +60,47 @@ public sealed class SequenceTriggerHost : IDisposable
         ArgumentNullException.ThrowIfNull(gesture);
         ArgumentNullException.ThrowIfNull(action);
 
-        var existing = Find(id);
-        if (existing is null)
+        lock (_matchGate)
         {
-            _bindings.Add(new Binding
+            var existing = Find(id);
+            if (existing is null)
             {
-                Id = id,
-                Gesture = gesture,
-                Matcher = new TriggerSequenceMatcher(gesture),
-                Action = action,
-            });
-            return;
-        }
+                _bindings.Add(new Binding
+                {
+                    Id = id,
+                    Matcher = new TriggerSequenceMatcher(gesture),
+                    Action = action,
+                });
+                return;
+            }
 
-        existing.Gesture = gesture;
-        existing.Matcher = new TriggerSequenceMatcher(gesture);
-        existing.Action = action;
-        existing.Enabled = true;
+            existing.Matcher = new TriggerSequenceMatcher(gesture);
+            existing.Action = action;
+            existing.Enabled = true;
+        }
     }
 
     public void ClearBinding(string id)
     {
-        var existing = Find(id);
-        if (existing is not null) _bindings.Remove(existing);
-        if (_bindings.Count == 0) StopIfIdle();
+        bool empty;
+        lock (_matchGate)
+        {
+            var existing = Find(id);
+            if (existing is not null) _bindings.Remove(existing);
+            empty = _bindings.Count == 0;
+        }
+        if (empty) StopListening();
     }
 
     public void SetBindingEnabled(string id, bool enabled)
     {
-        var existing = Find(id);
-        if (existing is null) return;
-
-        existing.Enabled = enabled;
-        existing.Matcher.Reset();
+        lock (_matchGate)
+        {
+            var existing = Find(id);
+            if (existing is null) return;
+            existing.Enabled = enabled;
+            existing.Matcher.Reset();
+        }
     }
 
     public bool IsBindingActive(string id)
@@ -103,45 +112,55 @@ public sealed class SequenceTriggerHost : IDisposable
     /// <summary>录制快捷键时临时暂停匹配，避免边录边触发。</summary>
     public void SetSuspended(bool suspended)
     {
-        if (_suspended == suspended) return;
-        _suspended = suspended;
-        _detector.Reset();
-        foreach (var binding in _bindings)
+        lock (_matchGate)
         {
-            binding.Matcher.Reset();
+            if (_suspended == suspended) return;
+            _suspended = suspended;
+            ResetMatching();
         }
+    }
+
+    // Windows 不通知低级钩子已被超时移除。用户明确重新注册时，无条件重装，保留两套绑定和暂停状态。
+    internal bool RestartIfBound(out int errorCode)
+    {
+        errorCode = 0;
+        if (_bindings.Count == 0) return true;
+        StopListening();
+        return TryInstall(out errorCode);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        if (_started)
+        lock (_matchGate)
         {
-            _source.KeyEvent -= OnKeyEvent;
-            _source.Stop();
-            _started = false;
+            if (_disposed) return;
+            _disposed = true;
+            _bindings.Clear();
         }
-
-        _bindings.Clear();
+        StopListening();
         _source.Dispose();
     }
 
     private void OnKeyEvent(KeyboardEvent keyEvent)
     {
-        if (_disposed || _suspended || keyEvent.IsInjected) return;
-
-        var stroke = _detector.Process(keyEvent.VirtualKey, keyEvent.IsDown);
-        if (stroke is null) return;
-
-        foreach (var binding in _bindings)
+        if (keyEvent.IsInjected) return;
+        List<Action>? matched = null;
+        lock (_matchGate)
         {
-            if (!binding.Enabled) continue;
-            if (binding.Matcher.Feed(stroke.Value, keyEvent.TimestampMs) != TriggerMatchResult.Matched) continue;
+            if (_disposed || _suspended) return;
+            var stroke = _detector.Process(keyEvent.VirtualKey, keyEvent.IsDown);
+            if (stroke is null) return;
 
-            var action = binding.Action;
-            _dispatch(() => action());
+            foreach (var binding in _bindings)
+            {
+                if (!binding.Enabled) continue;
+                if (binding.Matcher.Feed(stroke.Value, keyEvent.TimestampMs) == TriggerMatchResult.Matched)
+                    (matched ??= []).Add(binding.Action);
+            }
         }
+        // 不持锁派发动作；生产环境始终异步送到 UI Dispatcher。
+        if (matched is not null)
+            foreach (var action in matched) _dispatch(action);
     }
 
     private Binding? Find(string id)
@@ -154,14 +173,20 @@ public sealed class SequenceTriggerHost : IDisposable
         return null;
     }
 
-    // 没有序列绑定后卸载钩子，避免用户改回组合键后仍有常驻键盘监听。
-    private void StopIfIdle()
+    // 不持有 _matchGate 等待消息线程退出，否则可能与正在执行的回调死锁。
+    private void StopListening()
     {
         if (!_started) return;
         _source.KeyEvent -= OnKeyEvent;
         _source.Stop();
         _started = false;
+        lock (_matchGate) ResetMatching();
+    }
+
+    private void ResetMatching()
+    {
         _detector.Reset();
+        foreach (var binding in _bindings) binding.Matcher.Reset();
     }
 
     private static Action<Action> CreateDefaultDispatcher()
@@ -175,7 +200,6 @@ public sealed class SequenceTriggerHost : IDisposable
     private sealed class Binding
     {
         public string Id = string.Empty;
-        public TriggerGesture Gesture = null!;
         public TriggerSequenceMatcher Matcher = null!;
         public Action Action = static () => { };
         public bool Enabled = true;
