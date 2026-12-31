@@ -1,6 +1,6 @@
 [package]
 name = "flickd-preview"
-version = "3.0.0-alpha.6"
+version = "3.0.0-alpha.6.1"
 edition = "2024"
 license = "MIT"
 publish = false

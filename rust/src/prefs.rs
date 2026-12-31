@@ -42,7 +42,14 @@ impl Prefs {
     }
 
     pub fn load(root: PathBuf) -> Result<(Store, Self), String> {
-        let (store, bytes) = Store::preferences_in(root)?;
+        Self::decode(Store::preferences_in(root)?)
+    }
+
+    pub fn open() -> Result<(Store, Self), String> {
+        Self::decode(Store::open_preferences()?)
+    }
+
+    fn decode((store, bytes): (Store, Option<Vec<u8>>)) -> Result<(Store, Self), String> {
         let mut value: Self = match bytes {
             None => Self::default(),
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,

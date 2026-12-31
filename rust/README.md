@@ -1,4 +1,4 @@
-# FlickD 轻启 · Windows 常驻预览 3.0.0-alpha.6
+# FlickD 轻启 · Windows 常驻预览 3.0.0-alpha.6.1
 
 解压到固定目录再运行 `flickd-preview.exe`。这是独立的 Rust + GPUI 预览，不是 WPF 2.5.3 升级包。无需管理员权限，不替换系统任务栏。请先退出旧预览，以免占用相同的快捷键或同时编辑工作区。
 
@@ -16,10 +16,12 @@
 
 ## 你的配置保存在哪里？
 
-1. 默认启动先找 `%APPDATA%\FlickD-Rust\workspace.json`。若尚未创建，读取 WPF 的 `%APPDATA%\FlickD\config.json` 或其自定义位置；没有旧配置就从空工作区开始。
+1. 在「设置 → 常规」底部查看实际数据目录。普通进程使用 `%APPDATA%\FlickD-Rust`；Windows 低完整性进程使用系统的 `LocalLow\FlickD-Rust`（通常在 `%USERPROFILE%\AppData` 下），避免初次创建目录时出现拒绝访问（错误 5）。无需修改权限或用管理员身份运行。
+   - 两个位置各自保存。受限版首次缺少某个文件时，只读参考普通版的对应文件；若仍无工作区，再读取 WPF 的 `%APPDATA%\FlickD\config.json` 或其自定义位置。没有旧配置就从空工作区开始。
+   - 普通版不会自动加载权限较低的启动目标。因此移动程序到不同权限的目录后，数据位置可能变化。换位置前请先从托盘退出并备份原目录，不要同时运行两版。
 2. **第一次成功编辑后，Rust 才保存独立副本**，此后两版互不写回、不会自动同步。只复制配置，不复制应用、快捷方式或自定义图标文件，原文件仍需保留。目录内的 `.workspace.lock` 是正常的写入互斥文件。
 3. 保存冲突时请先关闭其它实例，重新打开预览后再编辑。原件损坏时不会用空数据覆盖；修复或恢复前请先备份。备份 Rust 数据可以在退出后复制整个 `FlickD-Rust` 目录。当前文件上限 16 MiB。
-4. 外观、布局、热键和窗口行为单独保存在 `%APPDATA%\FlickD-Rust\preferences.json`。更改设置不会创建项目副本或替换撤销记录。无法解析时保留原件，使用默认偏好并阻止覆盖，退出后备份再修复。
+4. 项目保存在数据目录的 `workspace.json`，外观、布局、热键和窗口行为单独保存在同目录的 `preferences.json`。更改设置不会创建项目副本或替换撤销记录。无法解析时保留原件，使用默认偏好并阻止覆盖，退出后备份再修复。
 5. `--config` 和 `--demo` 都只读，不接管正常实例、托盘、登录项或全局热键，不加载或保存个人偏好。请仅加载可信配置。只读模式仍可主动打开真实目标。
 
 ## 开始试用
@@ -48,6 +50,7 @@ Windows x64，Rust stable MSVC、Visual Studio C++ Build Tools 和 Windows SDK�
 ```powershell
 cargo build --locked --release
 cargo test --locked --release
+cargo test --locked --release --lib real_profile_batch_move_preferences_and_restart -- --ignored --nocapture
 cargo test --locked --release --test preview -- --ignored --nocapture
 cargo run --locked --release --example search_timing
 pwsh -File ./package.ps1

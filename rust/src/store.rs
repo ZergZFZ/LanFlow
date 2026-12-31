@@ -2,6 +2,8 @@
 //! enabling edits; an empty or corrupt file must never become a first run.
 #![cfg(windows)]
 
+mod profile;
+
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -17,19 +19,24 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const DOCUMENT: &str = "workspace.json";
+const PREFERENCES: &str = "preferences.json";
 const LOCK: &str = ".workspace.lock";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Store {
     root: PathBuf,
+    seed_dir: Option<PathBuf>,
     document: &'static str,
     expected: Option<Vec<u8>>,
 }
 
 impl Store {
     pub fn open() -> Result<(Self, Option<Vec<u8>>), String> {
-        let appdata = env::var_os("APPDATA").map(PathBuf::from).ok_or("APPDATA 不可用")?;
-        Self::open_in(appdata.join("FlickD-Rust"))
+        profile::Profile::current()?.open(DOCUMENT)
+    }
+
+    pub fn open_preferences() -> Result<(Self, Option<Vec<u8>>), String> {
+        profile::Profile::current()?.open(PREFERENCES)
     }
 
     pub fn open_in(root: PathBuf) -> Result<(Self, Option<Vec<u8>>), String> {
@@ -37,7 +44,7 @@ impl Store {
     }
 
     pub fn preferences_in(root: PathBuf) -> Result<(Self, Option<Vec<u8>>), String> {
-        Self::open_document(root, "preferences.json")
+        Self::open_document(root, PREFERENCES)
     }
 
     fn open_document(root: PathBuf, document: &'static str) -> Result<(Self, Option<Vec<u8>>), String> {
@@ -50,32 +57,43 @@ impl Store {
             Ok(_directory) => read_document(&root, document),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
-        }.map_err(|error| format!("读取 Rust 工作区失败：{error}"))?;
+        }.map_err(|error| format!("读取 {} 失败：{error}", root.join(document).display()))?;
         let bytes = expected.clone();
-        Ok((Self { root, document, expected }, bytes))
+        Ok((Self { root, seed_dir: None, document, expected }, bytes))
     }
 
     pub fn directory(&self) -> &Path {
         &self.root
     }
 
+    pub fn source_directory(&self) -> &Path {
+        self.seed_dir.as_deref().unwrap_or(&self.root)
+    }
+
     pub fn save(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
             return Err("Rust 工作区不能为空或超过 16 MiB".into());
         }
-        self.commit(bytes).map_err(|error| format!("保存 Rust 工作区失败：{error}"))?;
+        let mut stage = "创建数据目录";
+        self.commit(bytes, &mut stage).map_err(|error| {
+            let what = if self.document == PREFERENCES { "设置" } else { "工作区" };
+            format!("保存{what}失败 · {stage}：{error}（{}）", self.root.join(self.document).display())
+        })?;
+        self.seed_dir = None;
         self.expected = Some(bytes.to_vec());
         Ok(())
     }
 
-    fn commit(&self, bytes: &[u8]) -> io::Result<()> {
+    fn commit(&self, bytes: &[u8], stage: &mut &'static str) -> io::Result<()> {
         if self.expected.is_none() {
             match fs::create_dir(&self.root) {
                 Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
                 _ => {}
             }
         }
+        *stage = "打开数据目录";
         let _directory = open_directory(&self.root)?;
+        *stage = "获取写入锁";
         // Lock the handle, not the existence of a file: a crash releases it.
         // Never unlink or truncate this sidecar, even when the save fails.
         let lock = OpenOptions::new().write(true).create(true).truncate(false)
@@ -83,6 +101,7 @@ impl Store {
             .open(self.root.join(LOCK))?;
         check_regular(&lock)?;
 
+        *stage = "创建临时文件";
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (temp, mut file) = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -93,14 +112,16 @@ impl Store {
             }
         };
         let result = (|| {
+            *stage = "写入临时文件";
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
 
             // Check under the same cross-process lock as the rename. Compare
             // exact bytes, including absence; size and timestamps can collide.
+            *stage = "核对原件";
             if read_document(&self.root, self.document)? != self.expected {
-                return Err(io::Error::other("工作区已被其他程序修改，请重新加载后再保存"));
+                return Err(io::Error::other("文件已被其他程序修改，请重新加载后再保存"));
             }
             let target = self.root.join(self.document);
             let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
@@ -111,6 +132,7 @@ impl Store {
                 flags |= MOVEFILE_REPLACE_EXISTING;
             }
             // Both names are in the same directory; never fall back to copying.
+            *stage = "原子替换文件";
             if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
                 return Err(io::Error::last_os_error());
             }

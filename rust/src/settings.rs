@@ -131,7 +131,8 @@ impl Launcher {
         let c = Palette::themed(self.dark, self.prefs.accent);
         let ui = Ui { s, c, busy: self.saving, cx };
         let body = match s.page {
-            Page::General => ui.general(),
+            Page::General => ui.general().child(div().text_size(px(12.)).text_color(c.soft)
+                .child(format!("数据目录：{}", self.data_directory()))),
             Page::Hotkey => ui.hotkey(),
             Page::Appearance => ui.appearance(self.glass_active, self.prefs.glass),
             Page::Layout => ui.layout(),

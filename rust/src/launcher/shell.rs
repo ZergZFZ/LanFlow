@@ -50,9 +50,7 @@ impl Shell {
                 }
                 Err(e) => shell.warning = format!("托盘不可用，将使用任务栏：{e}"),
             }
-            let loaded = std::env::var_os("APPDATA").ok_or_else(|| "APPDATA 不可用".to_string())
-                .and_then(|dir| Prefs::load(std::path::Path::new(&dir).join("FlickD-Rust")));
-            match loaded {
+            match Prefs::open() {
                 Ok((store, prefs)) => { shell.store = Some(store); shell.initial = prefs; }
                 Err(e) => shell.warning = format!("偏好异常，已保留原件并使用默认设置：{e}"),
             }
@@ -235,6 +233,11 @@ impl Launcher {
 
     pub fn can_configure(&self) -> bool {
         self.shell.store.is_some() || (self.saving && !self.writing_workspace)
+    }
+
+    pub fn data_directory(&self) -> String {
+        self.shell.store.as_ref().or(self.store.as_ref())
+            .map(|s| s.directory().display().to_string()).unwrap_or_default()
     }
 
     pub fn switch_theme(&mut self, win: &mut Window, cx: &mut Context<Self>) {

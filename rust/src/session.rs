@@ -33,7 +33,7 @@ impl Session {
 
     fn load(store: Store, existing: Option<Vec<u8>>, seed: impl FnOnce() -> Result<Workspace, String>) -> Result<Self, String> {
         let data = match existing {
-            Some(bytes) => Workspace::from_bytes(&bytes, store.directory())
+            Some(bytes) => Workspace::from_bytes(&bytes, store.source_directory())
                 .map_err(|error| format!("Rust 工作区读取失败，已保留原件：{error}"))?,
             None => seed()?,
         };
