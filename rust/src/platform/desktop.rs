@@ -19,7 +19,10 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         Controls::MARGINS,
-        Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, SetFocus, VK_LBUTTON, VK_RBUTTON},
+        Input::KeyboardAndMouse::{
+            GetActiveWindow, GetAsyncKeyState, GetFocus, IsWindowEnabled, SetActiveWindow,
+            SetFocus, VK_LBUTTON, VK_RBUTTON,
+        },
         WindowsAndMessaging::{
             GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW,
             GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
@@ -120,7 +123,7 @@ pub fn release_raise(hwnd: isize) {
     if let Some(window) = owned(hwnd) && is_raised(hwnd) { set_raised(window,false); }
 }
 
-/// False can mean visible but denied foreground activation by Windows.
+/// Show and raise the panel. Visibility alone doesn't mean it can receive input.
 pub fn show(hwnd: isize, follow_cursor: bool) -> bool {
     let Some(window) = owned(hwnd) else {
         return false;
@@ -135,17 +138,41 @@ pub fn show(hwnd: isize, follow_cursor: bool) -> bool {
         if IsWindowVisible(window) == 0 {
             ShowWindow(window, SW_SHOW);
         }
-        set_raised(window,true);
+        set_raised(window, true);
+    }
+    focus_on_request(hwnd)
+}
+
+/// Only for a user-requested reveal on the GPUI window thread. A later
+/// verification must not restore, move or raise a panel the user has dismissed.
+pub fn focus_on_request(hwnd: isize) -> bool {
+    // is_visible also verifies process, window thread and top-level ownership.
+    if !is_visible(hwnd) {
+        return false;
+    }
+    let window = hwnd as HWND;
+    unsafe {
+        if IsWindowEnabled(window) == 0 {
+            return false;
+        }
         if GetForegroundWindow() != window {
             SetForegroundWindow(window);
         }
+        // Never use thread-local activation or focus to override a denied request.
         if !is_active(hwnd) {
             return false;
+        }
+        if GetActiveWindow() != window {
+            SetActiveWindow(window);
+            if GetActiveWindow() != window || !is_active(hwnd) {
+                return false;
+            }
         }
         if GetFocus() != window {
             SetFocus(window);
         }
-        GetFocus() == window && is_active(hwnd)
+        // Both setters return the previous HWND and can dispatch messages.
+        GetFocus() == window && GetActiveWindow() == window && is_active(hwnd)
     }
 }
 

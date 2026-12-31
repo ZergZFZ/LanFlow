@@ -17,6 +17,10 @@ pub(crate) struct Launcher {
     pub prefs: Prefs,
     pub settings: Option<Settings>,
     pub transfer: crate::transfer::Transfer,
+    pub capture_busy: bool,
+    pub ocr_result: Option<Entity<InputState>>,
+    hover_ticket: u64,
+    hover_group: Option<usize>,
     pub selection: Selection,
     pub startup: bool,
     pub glass_active: bool,
@@ -103,6 +107,7 @@ impl Launcher {
         let mut app = Self {
             startup: shell.integrated && platform::desktop::startup_enabled(),
             shell, prefs, settings: None, transfer: Default::default(), selection: Selection::default(), glass_active: false,
+            capture_busy: false, ocr_result: None, hover_ticket: 0, hover_group: None,
             reveal: Motion::new(0.), overlay: Motion::new(1.), was_modal: false,
             editor: None, managing: false, saving: false, writing_workspace: false, load_error: error, store,
             undo: None, edit_revision: 0, icon_ids: (0..data.items.len()).collect(),
@@ -171,11 +176,33 @@ impl Launcher {
     }
 
     pub fn has_modal(&self) -> bool {
-        self.editor.is_some() || self.settings.is_some() || self.organizer_modal()
+        self.editor.is_some() || self.settings.is_some() || self.organizer_modal() || self.ocr_result.is_some()
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |f, cx| f.focus(window, cx));
+    }
+
+    fn hover_allowed(&self, cx: &App) -> bool {
+        self.prefs.hover_groups && !self.managing && !self.has_modal() && !self.saving && !self.pending
+            && !self.capture_busy && self.query.is_empty() && !cx.has_active_drag()
+    }
+
+    pub fn hover_category(&mut self, index: usize, over: bool, win: &mut Window, cx: &mut Context<Self>) {
+        if !over && self.hover_group != Some(index) { return; }
+        self.hover_ticket = self.hover_ticket.wrapping_add(1);
+        self.hover_group = over.then_some(index);
+        let group = index.checked_sub(1);
+        if !over || group == self.group || !self.hover_allowed(cx) { return; }
+        let ticket = self.hover_ticket;
+        cx.spawn_in(win, async move |this,cx| {
+            Timer::after(Duration::from_millis(160)).await;
+            let _ = this.update_in(cx, |app,win,cx| {
+                if app.hover_ticket != ticket || !app.hover_allowed(cx) || index > app.data.groups.len()
+                    || !win.is_window_active() || app.composing(win,cx) { return; }
+                app.select_group(group,win,cx);
+            });
+        }).detach();
     }
 
     pub fn select_group(&mut self, group: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,6 +216,8 @@ impl Launcher {
     }
 
     fn filter(&mut self, query: String, cx: &mut Context<Self>) {
+        self.hover_ticket = self.hover_ticket.wrapping_add(1);
+        self.hover_group = None;
         self.selection = Selection::default();
         self.rows = self.data.search(self.group, &query);
         self.selected = (!query.trim().is_empty() && !self.rows.is_empty()).then_some(0);
@@ -321,7 +350,7 @@ impl Launcher {
             return image.clone();
         }
         let item = &self.data.items[id];
-        if item.enabled { self.pool.request(token, &item.path, item.icon.as_deref(), 96); }
+        if item.enabled { self.pool.request(token, &item.path, item.icon.as_deref(), 128); }
         None
     }
 

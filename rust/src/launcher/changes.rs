@@ -200,6 +200,19 @@ impl Launcher {
         assert_eq!(reloaded.search(Some(1),""),[0,1]);
         assert_eq!(crate::backup::preview(&archive).unwrap().items.len(),1);
         eprintln!("backup smoke ok: export, preview, restore, undo, re-read");
+        view.update_in(cx, |app,win,cx| {
+            app.show_ocr("FlickD\nOCR".into(),win,cx);
+            cx.notify();
+        }).unwrap();
+        Timer::after(Duration::from_millis(160)).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(app.has_modal());
+            win.dispatch_action(Box::new(gpui_component::input::Escape),cx);
+        }).unwrap();
+        Timer::after(Duration::from_millis(100)).await;
+        view.update_in(cx, |app,_,_| {
+            assert!(app.ocr_result.is_none());
+        }).unwrap();
         temp.close().unwrap();
         view.update_in(cx, |_,_,cx| cx.quit()).unwrap();
     }

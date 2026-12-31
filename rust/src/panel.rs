@@ -61,7 +61,7 @@ fn row_height(prefs: &Prefs, detail: bool) -> f32 {
 }
 
 fn action(id: &'static str, title: &'static str, c: Palette) -> Stateful<Div> {
-    div().id(id).h(px(31.)).flex_none().flex().items_center().justify_center()
+    div().id(id).occlude().h(px(31.)).flex_none().flex().items_center().justify_center()
         .rounded(px(10.)).px_3().cursor_pointer().text_size(px(12.)).text_color(c.accent)
         .hover(move |s| s.bg(c.tint)).child(title)
 }
@@ -86,28 +86,31 @@ impl Launcher {
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(div().text_size(px(11.)).text_color(colors.soft).child(count.to_string()))
                 .on_click(cx.listener(move |this, _, win, cx| this.select_group(group, win, cx)))
+                .on_hover(cx.listener(move |this, over: &bool, win, cx| this.hover_category(index,*over,win,cx)))
                 .when_some(group.filter(|_| self.managing), |row,g| self.organize_group(row,g,colors,cx))
         });
-        div().w(px(RAIL)).h_full().flex_none().flex().flex_col().px_3().pb_3()
+        div().occlude().w(px(RAIL)).h_full().flex_none().flex().flex_col().px_3().pb_3()
             .child(div().id("brand").h(px(82.)).flex_none().flex().items_center().px_3().gap_3()
                 .window_control_area(WindowControlArea::Drag)
                 .child(img(self.logo.clone()).size(px(36.)))
                 .child(div().font_family("Segoe UI").font_weight(FontWeight::BOLD).text_size(px(21.)).child("FlickD")))
-            .child(div().px_3().pb_2().text_size(px(12.)).text_color(colors.soft).child("我的工作区"))
+            .child(div().id("rail-title").window_control_area(WindowControlArea::Drag)
+                .px_3().pb_2().text_size(px(12.)).text_color(colors.soft).child("我的工作区"))
             .child(div().id("rail").flex_1().min_h_0().overflow_y_scroll().children(nav))
             .when(self.editable(), |rail| rail.child(action("new-group", "＋  新建分组", colors)
                 .justify_start().on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddGroup,win,cx)))))
-            .child(div().h(px(32.)).px_2().flex_none().flex().items_center().gap_2().text_color(colors.soft).text_size(px(12.))
+            .child(div().id("rail-footer").window_control_area(WindowControlArea::Drag)
+                .h(px(32.)).px_2().flex_none().flex().items_center().gap_2().text_color(colors.soft).text_size(px(12.))
                 .child(symbol(if self.editable() {"\u{e770}"} else {"\u{e72e}"},13.))
                 .child(if self.editable() {"3.0  ·  独立工作区"} else {"3.0  ·  只读预览"}))
     }
 
     fn header(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let tool = |id: &'static str, glyph: &'static str| div().id(id).flex().items_center().justify_center()
+        let tool = |id: &'static str, glyph: &'static str| div().id(id).occlude().flex().items_center().justify_center()
             .cursor_pointer().rounded(px(10.)).size(px(34.)).text_color(colors.soft)
             .hover(move |s| s.bg(colors.tint).text_color(colors.ink)).child(symbol(glyph,15.));
         div().flex().items_center().gap_2().h(px(80.)).flex_none().pr_4()
-            .child(div().flex_1().min_w_0().flex().items_center().gap_2().h(px(46.)).px_4()
+            .child(div().occlude().flex_1().min_w_0().flex().items_center().gap_2().h(px(46.)).px_4()
                 .bg(colors.field).border_1().border_color(colors.line).rounded(px(16.))
                 .child(symbol("\u{e721}",17.).text_color(colors.accent))
                 .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.saving || self.has_modal()).appearance(false).bordered(false)))
@@ -116,6 +119,7 @@ impl Launcher {
             .child(div().id("drag").h_full().w(px(22.)).window_control_area(WindowControlArea::Drag))
             .child(tool("theme", if self.dark {"\u{e706}"} else {"\u{e708}"})
                 .on_click(cx.listener(|this,_,win,cx| this.switch_theme(win,cx))))
+            .child(tool("capture", "\u{e722}").on_click(cx.listener(|this,_,win,cx| this.begin_capture(win,cx))))
             .when(self.can_configure(), |s| s.child(tool("settings", "\u{e713}")
                 .on_click(cx.listener(|this,_,win,cx| this.open_settings(win,cx)))))
             .child(tool("minimize", "\u{e921}").on_click(cx.listener(|this,_,win,_| this.minimize(win))))
@@ -130,7 +134,7 @@ impl Launcher {
         let item = &self.data.items[id];
         let selected = !self.managing && self.selected == Some(pos);
         let hover = self.heat.get(&id).map_or(0., Motion::value);
-        let side = self.prefs.icon_size as f32 + 3. * hover;
+        let side = self.prefs.icon_size as f32 + if self.glass_active { 0. } else { 3. * hover };
         let name = item.name.clone();
         let picture = match icon {
             Some(image) => img(image).size(px(side)).object_fit(ObjectFit::Contain).into_any_element(),
@@ -142,11 +146,14 @@ impl Launcher {
             }
         };
         div().w(relative(1./self.cols as f32)).h_full().p_1()
-            .child(div().id(("app",id)).relative().size_full().flex().flex_col().items_center().justify_center()
+            .child(div().id(("app",id)).occlude().relative().size_full().flex().flex_col().items_center().justify_center()
                 .rounded(px(18.)).border_1().border_color(if selected {colors.accent} else {rgba(0)})
                 .bg(if selected {colors.tint} else {Rgba { a: hover, ..colors.hover }})
                 .when(item.enabled || self.managing, |s| s.cursor_pointer())
-                .child(div().h(px(self.prefs.icon_size as f32 + 7.)).flex_none().flex().items_center().justify_center().child(picture))
+                .child(div().size(px(self.prefs.icon_size as f32 + 7.)).flex_none().flex().items_center().justify_center()
+                    // Keep alpha accumulation inside an opaque backplate, not on the desktop.
+                    .when(self.glass_active, |s| s.rounded(px(12.)).bg(colors.sheet))
+                    .child(picture))
                 .when(self.prefs.labels, |s| s.child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name)))
                 .when(self.prefs.labels && (!self.query.trim().is_empty() || (!item.enabled && self.prefs.density != 0)), |s| s.child(div().text_size(px(11.))
                     .w_full().px_1().text_center().truncate().text_color(colors.soft)
@@ -200,7 +207,8 @@ impl Launcher {
                 rows
             })).track_scroll(self.scroll.clone()).size_full();
         div().relative().flex_1().min_h_0().overflow_hidden()
-            .child(wheel).child(list).child(Scrollbar::vertical(&self.scroll)).into_any_element()
+            .child(wheel).child(list).child(div().absolute().right_0().top_0().h_full().w(px(12.))
+                .occlude().child(Scrollbar::vertical(&self.scroll))).into_any_element()
     }
 }
 
@@ -233,11 +241,12 @@ impl Render for Launcher {
             else if self.managing { "单击多选 · Shift 连选 · 双击编辑 · 拖至分组移动".into() }
             else if self.has_saved() { "Rust 工作区".into() }
             else { self.data.notice.clone() };
-        div().relative().size_full().flex().bg(base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
+        div().relative().size_full().flex().overflow_hidden().bg(base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
             .capture_action(cx.listener(|this, _: &input::MoveUp, win, cx| this.navigate(-1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::MoveDown, win, cx| this.navigate(1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
                 if this.settings.is_some() { return; }
+                if this.ocr_result.is_some() { cx.stop_propagation(); this.close_ocr(win,cx); return; }
                 if this.organizer_modal() {
                     cx.stop_propagation();
                     if !this.saving { this.dismiss_organizer(cx); this.focus(win,cx); }
@@ -255,11 +264,15 @@ impl Render for Launcher {
                 else if this.managing { this.toggle_manage(win,cx); }
                 else if !this.saving { this.collapse(win,cx); }
             }))
+            .when(!self.has_modal() && !self.managing && !cx.has_active_drag(), |s| s.child(
+                div().id("empty-drag-surface").absolute().top_0().left_0().size_full()
+                    .window_control_area(WindowControlArea::Drag)))
             .child(self.rail(c,cx))
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().opacity(0.67 + 0.33 * self.reveal.value())
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().opacity(if self.glass_active { 1. } else {0.67 + 0.33 * self.reveal.value()})
                 .child(self.header(c,cx))
                 .child(div().id("workspace").flex_1().min_h_0().mr_4().px(px(GUTTER-8.)).pb_2().flex().flex_col()
-                    .when_some(sheet, |s, fill| s.bg(fill)).rounded(px(22.)).border_1().border_color(c.line)
+                    .when_some(sheet, |s, fill| s.bg(fill)).overflow_hidden().rounded(px(22.))
+                    .when(!self.glass_active, |s| s.border_1().border_color(c.line))
                     .when(self.editable() && !self.saving && !self.has_modal() && self.query.is_empty(), |s| s
                         .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(c.tint).border_color(c.accent))
                         .on_drop(cx.listener(|this, files: &ExternalPaths, win, cx| {
@@ -291,6 +304,7 @@ impl Render for Launcher {
             .when(self.has_modal(), |s| s.child(div().absolute().top_0().left_0().size_full().opacity(0.5 + 0.5*self.overlay.value())
                 .child(if self.editor.is_some() { self.editor_overlay(cx) }
                     else if self.settings.is_some() { self.settings_overlay(cx) }
+                    else if self.ocr_result.is_some() { self.ocr_overlay(cx) }
                     else { self.organize_overlay(c,cx) })))
     }
 }

@@ -82,6 +82,8 @@ impl Ui<'_, '_> {
                 |s| &mut s.startup, s.startup))
             .child(self.toggle("跟随鼠标唤起", "唤起时在鼠标所在屏幕的工作区居中。",
                 |s| &mut s.draft.follow_cursor, s.draft.follow_cursor))
+            .child(self.toggle("悬停切换分类", "停留 160 毫秒自动切换；搜索和整理时暂停。",
+                |s| &mut s.draft.hover_groups, s.draft.hover_groups))
             .child(self.toggle("点击面板外部时隐藏", "普通模式下点击其他窗口时自动收起。",
                 |s| &mut s.draft.hide_outside, s.draft.hide_outside))
             .child(self.toggle("关闭时收起到托盘", "点击关闭按钮后，FlickD 仍在后台运行。",
@@ -109,6 +111,8 @@ impl Ui<'_, '_> {
                 .child(preset("双击 Shift", "Shift,Shift"))
                 .child(preset("双击 Ctrl", "Ctrl,Ctrl"))
                 .child(preset("双击 Alt", "Alt,Alt")))
+            .child(self.toggle("Ctrl + Alt + S  区域截图", "框选后可复制、保存 PNG、贴图或本地识字。",
+                |s| &mut s.draft.capture_key, self.s.draft.capture_key))
             .child(div().mt_2().rounded(px(10.)).bg(c.base).px_3().py_2()
                 .child(self.note("组合键：Ctrl、Alt、Shift 或 Win，加上字母、数字、F1–F24 或 Space。"))
                 .child(self.note("双击修饰键：用逗号分隔，例如 Shift,Shift。")))

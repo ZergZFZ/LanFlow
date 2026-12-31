@@ -16,6 +16,7 @@ try {
     New-Item -ItemType Directory -Force $dir, $output | Out-Null
     Copy-Item (Join-Path $graph.target_directory 'release/flickd-preview.exe') $dir
     Copy-Item '../LICENSE', './README.md' $dir
+    Copy-Item './WINSHUN-NOTICE.txt' $dir
 
     # Bundle upstream license/notice files as data, not executable scripts.
     $notices = Join-Path $dir 'licenses'

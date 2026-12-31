@@ -4,6 +4,7 @@ use gpui_component::{Theme, ThemeMode};
 
 type Actions = async_channel::Receiver<TrayAction>;
 type Binding = (Hotkey, async_channel::Receiver<()>);
+const CAPTURE_KEY: &str = "Ctrl+Alt+S";
 
 #[derive(Default)]
 pub struct Shell {
@@ -15,6 +16,8 @@ pub struct Shell {
     hwnd: isize,
     revision: u64,
     binding: u64,
+    capture_revision: u64,
+    capture_binding: Option<Hotkey>,
     events: Vec<Actions>,
     tray: Option<Tray>,
     instance: Option<InstanceGuard>,
@@ -80,6 +83,7 @@ impl Launcher {
         }
         cx.on_app_quit(|app, _| {
             app.hotkey.take();
+            app.shell.capture_binding.take();
             app.shell.tray.take();
             app.shell.instance.take();
             async {}
@@ -90,8 +94,9 @@ impl Launcher {
                     if this.update_in(cx, |app, win, cx| match action {
                         TrayAction::Quit if !app.saving => cx.quit(),
                         TrayAction::Quit => { app.message = "正在保存，请稍后退出".into(); cx.notify(); }
-                        TrayAction::Show => app.show(false,win,cx),
-                        TrayAction::Settings => app.show(true,win,cx),
+                        TrayAction::Show if !app.capture_busy => app.show(false,win,cx),
+                        TrayAction::Settings if !app.capture_busy => app.show(true,win,cx),
+                        _ => {}
                     }).is_err() { break; }
                 }
             }).detach();
@@ -102,14 +107,23 @@ impl Launcher {
                 Err(e) => self.message = e,
             }
         }
+        if self.shell.integrated && self.prefs.capture_key {
+            match Hotkey::with_binding(CAPTURE_KEY) {
+                Ok(binding) => self.listen_capture(Some(binding),win,cx),
+                Err(e) => self.message = format!("截图快捷键不可用：{e}"),
+            }
+        }
         cx.observe_window_activation(win, |app, win, cx| {
             let hwnd = app.shell.hwnd;
             if win.is_window_active() {
-                if app.message == "请点击搜索框开始输入" { app.message.clear(); cx.notify(); }
+                if app.message == "请点击搜索框开始输入" && !app.has_modal() && !app.capture_busy {
+                    app.message.clear(); app.focus(win,cx); cx.notify();
+                }
                 return;
             }
             let revision = app.shell.revision;
             cx.spawn_in(win, async move |this,cx| {
+                Timer::after(Duration::from_millis(140)).await;
                 if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() == Some(true)
                     && !desktop::is_active(hwnd) { desktop::release_raise(hwnd); }
             }).detach();
@@ -126,7 +140,7 @@ impl Launcher {
     }
 
     fn auto_hide(&self) -> bool {
-        self.prefs.hide_outside && !self.has_modal() && !self.saving && !self.managing && !self.pending
+        self.prefs.hide_outside && !self.has_modal() && !self.saving && !self.managing && !self.pending && !self.capture_busy
     }
 
     pub(super) fn smoke_tray(win: &Window, cx: &Context<Self>) {
@@ -143,6 +157,9 @@ impl Launcher {
                 assert!(desktop::is_visible(app.shell.hwnd));
                 assert!(app.painted > 0);
                 assert!(desktop::is_raised(app.shell.hwnd),"panel did not enter the topmost band");
+                if desktop::is_active(app.shell.hwnd) {
+                    assert!(app.input.read(cx).focus_handle(cx).is_focused(win));
+                }
                 eprintln!("tray smoke: visible, raised=true, active={}, viewport={:?}, translucent={}",
                     desktop::is_active(app.shell.hwnd), win.viewport_size(), app.glass_active);
                 assert!(!app.should_close(win,cx));
@@ -172,10 +189,25 @@ impl Launcher {
             cx.spawn_in(win, async move |this, cx| {
                 while events.recv().await.is_ok() {
                     if this.update_in(cx, |app, win, cx| {
-                        if app.shell.binding != revision || app.saving { return; }
-                        if desktop::is_active(app.shell.hwnd) || (desktop::is_visible(app.shell.hwnd) && desktop::is_raised(app.shell.hwnd)) {
+                        if app.shell.binding != revision || app.saving || app.capture_busy { return; }
+                        if desktop::is_active(app.shell.hwnd) {
                             if !app.has_modal() && !app.composing(win,cx) { app.collapse(win,cx); }
                         } else { app.show(false,win,cx); }
+                    }).is_err() { break; }
+                }
+            }).detach();
+            guard
+        });
+    }
+
+    fn listen_capture(&mut self, binding: Option<Binding>, win: &Window, cx: &Context<Self>) {
+        self.shell.capture_revision += 1;
+        let revision = self.shell.capture_revision;
+        self.shell.capture_binding = binding.map(|(guard,events)| {
+            cx.spawn_in(win, async move |this,cx| {
+                while events.recv().await.is_ok() {
+                    if this.update_in(cx, |app,win,cx| {
+                        if app.shell.capture_revision == revision { app.begin_capture(win,cx); }
                     }).is_err() { break; }
                 }
             }).detach();
@@ -186,13 +218,23 @@ impl Launcher {
     // Run native moves outside update_in: WM_DPICHANGED and focus notifications
     // can synchronously reenter the GPUI window. Never synthesize Alt for focus.
     fn show(&mut self, settings: bool, win: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_modal() && !settings { self.focus(win,cx); }
         self.shell.revision += 1;
         let revision = self.shell.revision;
         let hwnd = self.shell.hwnd;
         let follow = self.prefs.follow_cursor && !self.has_modal();
         cx.spawn_in(win, async move |this, cx| {
             if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() != Some(true) { return; }
-            let active = desktop::show(hwnd, follow);
+            let previous = unsafe { GetForegroundWindow() as isize };
+            let mut active = desktop::show(hwnd, follow);
+            if !active {
+                Timer::after(Duration::from_millis(50)).await;
+                let valid = this.update_in(cx, |app,_,_| app.shell.revision == revision && !app.capture_busy).ok() == Some(true);
+                let front = unsafe { GetForegroundWindow() as isize };
+                if valid && (front == previous || front == hwnd || front == 0) {
+                    active = desktop::focus_on_request(hwnd);
+                }
+            }
             let _ = this.update_in(cx, |app,win,cx| {
                 if app.shell.revision != revision { return; }
                 if !app.has_modal() {
@@ -233,7 +275,7 @@ impl Launcher {
     }
 
     pub fn should_close(&mut self, win: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.saving { return false; }
+        if self.saving || self.capture_busy { return false; }
         if self.shell.has_tray() && self.prefs.close_to_tray {
             self.collapse(win,cx);
             return false;
@@ -290,14 +332,19 @@ impl Launcher {
         let change_login = integrated && startup != old_startup;
         let rebind = integrated && (next.hotkey != self.prefs.hotkey
             || (self.settings.is_some() && !next.hotkey.is_empty() && self.hotkey.is_none()));
+        let rebind_capture = integrated && (next.capture_key != self.prefs.capture_key
+            || (self.settings.is_some() && next.capture_key && self.shell.capture_binding.is_none()));
         self.saving = true;
         self.message = "正在保存设置…".into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             // Keep the existing registration alive until both commits succeed.
-            let result = (|| -> Result<Option<Binding>,String> {
+            let result = (|| -> Result<(Option<Binding>,Option<Binding>),String> {
                 let binding = if rebind && !next.hotkey.is_empty() {
                     Some(Hotkey::with_binding(&next.hotkey)?)
+                } else { None };
+                let capture_binding = if rebind_capture && next.capture_key {
+                    Some(Hotkey::with_binding(CAPTURE_KEY)?)
                 } else { None };
                 if change_login { desktop::set_startup(startup)?; }
                 if let Err(error) = next.save(&mut store) {
@@ -306,7 +353,7 @@ impl Launcher {
                     }
                     return Err(error);
                 }
-                Ok(binding)
+                Ok((binding,capture_binding))
             })();
             let actual = if change_login { desktop::startup_enabled() } else { old_startup };
             (store, next, actual, result)
@@ -319,8 +366,9 @@ impl Launcher {
                 app.startup = actual;
                 match result {
                     Err(error) => app.message = error,
-                    Ok(binding) => {
+                    Ok((binding,capture_binding)) => {
                         if rebind { app.listen(binding,win,cx); }
+                        if rebind_capture { app.listen_capture(capture_binding,win,cx); }
                         if next.density != app.prefs.density || next.icon_size != app.prefs.icon_size
                             || next.labels != app.prefs.labels { app.reset_scroll(); }
                         app.prefs = next;

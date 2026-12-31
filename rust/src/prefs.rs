@@ -12,6 +12,10 @@ pub struct Prefs {
     pub blur: bool,
     pub motion: bool,
     pub follow_cursor: bool,
+    #[serde(skip_serializing_if = "is_enabled")]
+    pub hover_groups: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub capture_key: bool,
     pub hide_outside: bool,
     pub close_to_tray: bool,
     pub hotkey: String,
@@ -22,10 +26,13 @@ pub struct Prefs {
     pub opacity: u8,
 }
 
+fn is_enabled(flag: &bool) -> bool { *flag }
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             dark: true, glass: true, blur: false, motion: true, follow_cursor: true,
+            hover_groups: true, capture_key: false,
             hide_outside: true, close_to_tray: true, hotkey: "Ctrl+Alt+F10".into(),
             density: 1, icon_size: 46, labels: true, accent: 0, opacity: 72,
         }
@@ -40,6 +47,9 @@ impl Prefs {
         }
         self.hotkey = if self.hotkey.trim().is_empty() { String::new() }
             else { Hotkey::normalize(self.hotkey.trim())? };
+        if self.capture_key && self.hotkey == "Ctrl+Alt+S" {
+            return Err("截图和面板不能共用 Ctrl+Alt+S，请先更换面板快捷键".into());
+        }
         Ok(())
     }
 

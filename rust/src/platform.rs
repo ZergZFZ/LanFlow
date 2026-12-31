@@ -2,6 +2,7 @@
 
 mod hotkey;
 mod icon;
+pub mod capture;
 pub mod desktop;
 pub mod tray;
 
@@ -84,8 +85,27 @@ fn launch_target(path: &Path) -> Result<Vec<u16>, String> {
 
 /// Open an existing filesystem item using the Windows shell. Run on a worker.
 pub fn launch(path: &Path) -> Result<(), String> {
+    launch_with(path, shell_execute)
+}
+
+fn launch_with(
+    path: &Path,
+    execute: impl FnOnce(&[u16]) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let wide = launch_target(path)?;
-    let _apartment = ShellApartment::enter()?;
+    // GPUI's background thread may already be MTA. Never change its COM mode.
+    std::thread::Builder::new()
+        .name("flickd-shell-launch".into())
+        .spawn(move || {
+            let _apartment = ShellApartment::enter()?;
+            execute(&wide)
+        })
+        .map_err(|error| format!("无法创建 Windows Shell 启动线程：{error}"))?
+        .join()
+        .map_err(|_| "Windows Shell 启动线程异常退出".to_owned())?
+}
+
+fn shell_execute(wide: &[u16]) -> Result<(), String> {
     let mut request: SHELLEXECUTEINFOW = unsafe { zeroed() };
     request.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     // Complete Shell/DDE hand-off before this worker can tear down its COM
@@ -133,6 +153,53 @@ impl Drop for ShellApartment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_from_mta_uses_sta_and_returns_shell_result() {
+        use windows_sys::Win32::{
+            Foundation::RPC_E_CHANGED_MODE,
+            System::Com::{
+                APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_STA, COINIT_MULTITHREADED, CoGetApartmentType,
+            },
+        };
+
+        fn apartment_type() -> i32 {
+            let (mut kind, mut qualifier) = (0, 0);
+            assert_eq!(unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }, 0);
+            kind
+        }
+
+        std::thread::spawn(|| {
+            assert_eq!(
+                unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) },
+                0
+            );
+            let _mta = ShellApartment; // Balance CoInitializeEx on this thread.
+            assert_eq!(
+                unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) },
+                RPC_E_CHANGED_MODE
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Test shortcut.lnk");
+            std::fs::write(&path, []).unwrap();
+            let caller = std::thread::current().id();
+            for expected in [Ok(()), Err("模拟 Shell 错误".to_owned())] {
+                let result = expected.clone();
+                let target = wide_path(&path).unwrap();
+                let actual = launch_with(&path, move |wide| {
+                    assert_ne!(std::thread::current().id(), caller);
+                    assert!(matches!(apartment_type(), APTTYPE_STA | APTTYPE_MAINSTA));
+                    assert_eq!(wide, target.as_slice());
+                    result
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(apartment_type(), APTTYPE_MTA);
+            }
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn only_accepts_absolute_filesystem_paths() {
