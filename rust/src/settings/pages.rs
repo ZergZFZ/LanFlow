@@ -1,5 +1,4 @@
 use super::*;
-use crate::prefs::DEFAULT_CAPTURE_HOTKEY;
 use gpui_component::{input::Input, slider::Slider};
 
 impl Ui<'_, '_> {
@@ -92,50 +91,44 @@ impl Ui<'_, '_> {
             .child(self.note("恢复默认不会更改已有的开机启动设置。"))
     }
 
-    fn shortcut_card(&self, target: Shortcut, title: &'static str, hint: &'static str,
-        presets: &[(&'static str, &'static str)]) -> Div {
+    fn shortcut_row(&self, target: Shortcut, title: &'static str) -> Div {
         let c = self.c;
+        let recording = self.s.recording.is_some_and(|r| r.target == target);
         let field = target.input(self.s);
-        let current = field.read(self.cx).value();
-        let recording = self.s.recording == Some(target);
-        let choices = presets.iter().map(|&(name, value)| {
-            self.choice((name, target as usize), current.trim().eq_ignore_ascii_case(value), move |s, win, cx| {
+        let mut input = Input::new(field).disabled(self.busy).rounded(px(9.)).bg(c.field);
+        if !self.busy && !field.read(self.cx).value().is_empty() {
+            input = input.suffix(self.change(("shortcut-clear", target as usize), move |s, win, cx| {
                 s.recording = None;
-                target.input(s).update(cx, |input, cx| input.set_value(value, win, cx));
-            }).flex_basis(px(104.)).h(px(30.)).text_size(px(12.)).child(name)
-        });
+                target.input(s).update(cx, |input, cx| input.set_value("", win, cx));
+            }).size(px(20.)).tab_stop(false).rounded_full().text_color(c.soft)
+                .child(glyph("\u{e8bb}", 10.)));
+        }
         let record = self.change(("shortcut-record", target as usize), move |s, win, _| {
-            s.recording = if s.recording == Some(target) { None } else { Some(target) };
+            s.recording = (!recording).then(|| shortcut::Recording::new(target));
             s.record_focus[target as usize].focus(win);
         }).track_focus(&self.s.record_focus[target as usize])
-            .when(recording, |el| el.capture_key_down(self.cx.listener(Launcher::record_key_down)).bg(c.tint))
-            .border_color(if recording { c.accent } else { c.line }).text_color(c.accent).gap_2()
-            .child(glyph("\u{e765}", 14.)).child(if recording { "请按组合键 · Esc 取消" } else { "录制组合键" });
-
-        div().flex().flex_col().flex_grow().flex_basis(px(248.)).min_w_0().gap_2()
-            .border_1().border_color(c.line).rounded(px(12.)).p(px(12.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(self.note(hint))
-            .child(Input::new(field).disabled(self.busy).rounded(px(9.)).bg(c.field))
+            .w(px(82.)).gap_2().bg(c.tint).text_color(c.accent).font_weight(FontWeight::MEDIUM)
+            .when(recording, |el| el.bg(c.accent).text_color(c.sheet)
+                .capture_key_down(self.cx.listener(Launcher::record_key_down))
+                .on_modifiers_changed(self.cx.listener(Launcher::record_modifier)))
+            .child(glyph(if recording { "\u{e8bb}" } else { "\u{e765}" }, 14.))
+            .child(if recording { "取消" } else { "录入" });
+        div().flex().items_center().gap_3().h(px(40.)).flex_none()
+            .child(div().w(px(42.)).flex_none().font_weight(FontWeight::MEDIUM).child(title))
+            .child(div().flex_1().min_w_0().child(input))
             .child(record)
-            .child(div().flex().flex_wrap().gap(px(6.)).children(choices))
-            .when(target == Shortcut::Capture, |el| el.child(
-                self.toggle("启用截图快捷键", "关闭后保留上方组合键。",
-                    |s| &mut s.draft.capture_key, self.s.draft.capture_key)))
     }
 
     pub(super) fn hotkey(&self) -> Div {
-        div().flex().flex_col().gap_2()
-            .child(div().flex().flex_wrap().gap(px(12.))
-                .child(self.shortcut_card(Shortcut::Panel, "唤起与隐藏面板", "留空停用，也可选择双击修饰键。", &[
-                    ("Ctrl+Alt+F10", "Ctrl+Alt+F10"), ("Alt+Space", "Alt+Space"),
-                    ("双击 Shift", "Shift,Shift"), ("双击 Ctrl", "Ctrl,Ctrl"), ("双击 Alt", "Alt,Alt"), ("禁用", ""),
-                ]))
-                .child(self.shortcut_card(Shortcut::Capture, "区域截图", "框选后可复制、保存、贴图或识字。", &[
-                    (DEFAULT_CAPTURE_HOTKEY, DEFAULT_CAPTURE_HOTKEY), ("Ctrl+Shift+S", "Ctrl+Shift+S"),
-                    ("Alt+Shift+A", "Alt+Shift+A"), ("Ctrl+Alt+F9", "Ctrl+Alt+F9"),
-                ])))
-            .child(self.note("手动输入、录制或选择预设。组合键：Ctrl、Alt、Shift 或 Win + 字母、数字、F1–F24 或 Space。"))
+        let hint = if self.s.recording.is_some() {
+            "请按快捷键，或双击 Shift、Ctrl、Alt 中的一个。按 Esc 取消录入。"
+        } else {
+            "可直接输入组合键、F1–F24、PrintScreen 或双击键（如 Shift,Shift）。留空停用。"
+        };
+        div().flex().flex_col().gap_3()
+            .child(self.shortcut_row(Shortcut::Panel, "呼出"))
+            .child(self.shortcut_row(Shortcut::Capture, "截图"))
+            .child(self.note(hint))
     }
 
     pub(super) fn appearance(&self, glass_active: bool, glass_requested: bool) -> Div {
@@ -162,7 +155,7 @@ impl Ui<'_, '_> {
         };
         let glass_hint = if glass_requested && !glass_active {
             "系统透明效果不可用，已回退实色。请检查 Windows 透明效果及高对比度设置。"
-        } else { "面板边缘实时预览。透明可看见后方窗口，磨砂会模糊背景；数值越低越透。" };
+        } else { "拖开设置即可预览。透明可看见后方窗口，磨砂会模糊背景；数值越低越透。" };
         div().flex().flex_col().gap_2()
             .child(div().flex().gap_2().child(theme(false, "浅色", "\u{e706}"))
                 .child(theme(true, "深色", "\u{e708}")))
@@ -194,12 +187,10 @@ impl Ui<'_, '_> {
         let side = self.s.icon_size.read(self.cx).value().end() * 0.75;
         let cell = [64., 79., 94.][p.density.min(2) as usize];
         let tiles = [("文件", "\u{e8b7}"), ("浏览器", "\u{e774}"), ("照片", "\u{eb9f}"), ("音乐", "\u{e8d6}")]
-            .into_iter().enumerate().map(|(i, (label, icon))| {
+            .into_iter().map(|(label, icon)| {
                 div().w(px(cell)).flex().flex_col().items_center().gap_1()
-                    .child(div().size(px(side)).rounded(px(side * 0.28)).flex().items_center().justify_center()
-                        .bg(if i == 0 { sample.accent } else { sample.tint })
-                        .text_color(if i == 0 { sample.sheet } else { sample.accent })
-                        .child(glyph(icon, side * 0.52)))
+                    .child(div().size(px(side)).flex().items_center().justify_center()
+                        .text_color(sample.accent).child(glyph(icon, side * 0.82)))
                     .when(p.labels, |el| el.child(div().text_size(px(11.)).line_height(px(16.)).child(label)))
             });
         div().flex().flex_none().h(px(100.)).items_center().justify_center().rounded(px(12.))

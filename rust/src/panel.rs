@@ -50,12 +50,21 @@ fn symbol(glyph: &'static str, size: f32) -> Div {
     div().font_family("Segoe MDL2 Assets").text_size(px(size)).line_height(px(size + 2.)).child(glyph)
 }
 
-fn columns(width: f32, prefs: &Prefs) -> usize {
+#[derive(Clone,Copy)]
+struct GridLayout { density:u8, icon_size:u8, labels:bool }
+
+impl From<&Prefs> for GridLayout {
+    fn from(p:&Prefs) -> Self {
+        Self { density:p.density, icon_size:p.icon_size, labels:p.labels }
+    }
+}
+
+fn columns(width: f32, prefs: &GridLayout) -> usize {
     let cell = [86_f32,105.,126.][prefs.density as usize].max(prefs.icon_size as f32 + 24.);
     (((width - RAIL - 2. * GUTTER) / cell).floor() as usize).clamp(1, 16)
 }
 
-fn row_height(prefs: &Prefs, detail: bool) -> f32 {
+fn row_height(prefs: &GridLayout, detail: bool) -> f32 {
     let captions = if !prefs.labels { 0. } else if detail { 36. } else { 22. };
     prefs.icon_size as f32 + [24.,39.,54.][prefs.density as usize] + captions
 }
@@ -128,19 +137,18 @@ impl Launcher {
             })))
     }
 
-    fn tile(&mut self, pos: usize, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tile(&mut self, pos: usize, colors: Palette, layout:&GridLayout, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = self.rows[pos];
         let icon = self.icon(id);
         let item = &self.data.items[id];
         let selected = !self.managing && self.selected == Some(pos);
         let hover = self.heat.get(&id).map_or(0., Motion::value);
-        let side = self.prefs.icon_size as f32 + if self.glass_active { 0. } else { 3. * hover };
+        let side = layout.icon_size as f32 + if self.glass_active { 0. } else { 3. * hover };
         let name = item.name.clone();
         let picture = match icon {
             Some(image) => img(image).size(px(side)).object_fit(ObjectFit::Contain).into_any_element(),
             None => {
-                let tone = [0x5675d8,0x398879,0xb57342,0x6862c8,0xb95c78,0x407d9e][id%6];
-                div().size(px(side-3.)).rounded(px(13.)).bg(rgb(tone)).text_color(rgb(0xffffff))
+                div().size(px(side-3.)).text_color(colors.ink)
                     .text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).flex().items_center().justify_center()
                     .child(name.chars().next().unwrap_or('?').to_string()).into_any_element()
             }
@@ -150,12 +158,10 @@ impl Launcher {
                 .rounded(px(18.)).border_1().border_color(if selected {colors.accent} else {rgba(0)})
                 .bg(if selected {colors.tint} else {Rgba { a: hover, ..colors.hover }})
                 .when(item.enabled || self.managing, |s| s.cursor_pointer())
-                .child(div().size(px(self.prefs.icon_size as f32 + 7.)).flex_none().flex().items_center().justify_center()
-                    // Keep alpha accumulation inside an opaque backplate, not on the desktop.
-                    .when(self.glass_active, |s| s.rounded(px(12.)).bg(colors.sheet))
+                .child(div().size(px(layout.icon_size as f32 + 7.)).flex_none().flex().items_center().justify_center()
                     .child(picture))
-                .when(self.prefs.labels, |s| s.child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name)))
-                .when(self.prefs.labels && (!self.query.trim().is_empty() || (!item.enabled && self.prefs.density != 0)), |s| s.child(div().text_size(px(11.))
+                .when(layout.labels, |s| s.child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name)))
+                .when(layout.labels && (!self.query.trim().is_empty() || (!item.enabled && layout.density != 0)), |s| s.child(div().text_size(px(11.))
                     .w_full().px_1().text_center().truncate().text_color(colors.soft)
                     .child(if item.enabled {self.data.groups[item.group].clone()} else if item.path.is_empty() {"示例".into()} else {"不可用".into()})))
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| {
@@ -171,7 +177,7 @@ impl Launcher {
                 }))))
     }
 
-    fn grid(&self, colors: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn grid(&self, colors: Palette, layout:GridLayout, cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
             let blank = self.query.is_empty();
             return div().flex_1().flex().flex_col().gap_3().items_center().justify_center()
@@ -201,27 +207,35 @@ impl Launcher {
                 for row in range {
                     let start = row * this.cols;
                     let end = (start + this.cols).min(this.rows.len());
-                    rows.push(div().w_full().flex().h(px(row_height(&this.prefs,!this.query.trim().is_empty())))
-                        .children((start..end).map(|pos| this.tile(pos,colors,cx))));
+                    rows.push(div().w_full().flex().h(px(row_height(&layout,!this.query.trim().is_empty())))
+                        .children((start..end).map(|pos| this.tile(pos,colors,&layout,cx))));
                 }
                 rows
             })).track_scroll(self.scroll.clone()).size_full();
         div().relative().flex_1().min_h_0().overflow_hidden()
-            .child(wheel).child(list).child(div().absolute().right_0().top_0().h_full().w(px(12.))
-                .occlude().child(Scrollbar::vertical(&self.scroll))).into_any_element()
+            .child(wheel).child(list)
+            .when(!self.has_modal(),|el|el.child(div().absolute().right_0().top_0().h_full().w(px(12.))
+                .occlude().child(Scrollbar::vertical(&self.scroll)))).into_any_element()
     }
 }
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cols = columns(window.viewport_size().width.into(), &self.prefs);
+        let mut layout = GridLayout::from(&self.prefs);
+        if let Some((density,icon_size,labels)) = self.settings.as_ref().and_then(|s| s.preview_layout(cx)) {
+            layout.density = density;
+            layout.icon_size = icon_size;
+            layout.labels = labels;
+        }
+        let cols = columns(window.viewport_size().width.into(), &layout);
         if cols != self.cols {
             self.cols = cols;
             if let Some(pos) = self.selected { self.scroll.scroll_to_item(pos/cols, ScrollStrategy::Top); }
         }
         self.update_motion(window);
         self.pool.begin_frame();
-        let c = Palette::themed(self.dark, self.prefs.accent);
+        let c = self.settings.as_ref().and_then(|s|s.preview_palette())
+            .unwrap_or_else(||Palette::themed(self.dark, self.prefs.accent));
         let opacity = self.settings.as_ref().and_then(|s| s.preview_opacity(cx)).unwrap_or(self.prefs.opacity);
         let (base, sheet) = c.surfaces(self.glass_active, opacity);
         let hint = if self.managing { "".into() } else if self.hotkey.is_some() {
@@ -294,7 +308,7 @@ impl Render for Launcher {
                                 .on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddItem,win,cx)))))
                             .child(action("manage",if self.managing {"完成"} else {"整理"},c).bg(c.tint)
                                 .on_click(cx.listener(|this,_,win,cx| this.toggle_manage(win,cx))))))
-                    .child(self.grid(c,cx))
+                    .child(self.grid(c,layout,cx))
                     .when(self.managing, |s| s.child(self.organize_bar(c,cx))))
                 .child(div().flex().items_center().h(px(43.)).flex_none().pl_2().pr_6().gap_3().text_size(px(12.)).text_color(c.soft)
                     .child(div().flex_1().min_w_0().truncate().child(status))
@@ -328,7 +342,7 @@ mod tests {
     #[test]
     fn grid_adapts_without_zero_columns() {
         for (width,count) in [(0.,1),(640.,4),(880.,6),(1070.,8)] {
-            assert_eq!(super::columns(width, &super::Prefs::default()), count);
+            assert_eq!(super::columns(width, &super::GridLayout::from(&super::Prefs::default())), count);
         }
     }
 
@@ -336,7 +350,7 @@ mod tests {
     fn layout_reserves_room_for_the_largest_icon_and_search_caption() {
         for density in 0..=2 {
             for icon_size in 32..=64 {
-                let mut p = super::Prefs { density, icon_size, ..Default::default() };
+                let mut p = super::GridLayout { density, icon_size, labels:true };
                 assert!(super::row_height(&p,true) >= icon_size as f32 + 54.);
                 assert!(420. / super::columns(640.,&p) as f32 >= icon_size as f32 + 20.);
                 let labeled = super::row_height(&p,false);

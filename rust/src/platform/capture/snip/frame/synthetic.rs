@@ -1,7 +1,7 @@
 //! In-memory DIBs only. Exercise the real event, damage, drawing and export
 //! paths without opening a window, reading the screen or writing the clipboard.
 use super::*;
-use super::super::{Command, Monitor, Targets};
+use super::super::{Command, Monitor, Targets, Entry, text, toolbar};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 const W: i32 = 960;
@@ -104,6 +104,101 @@ fn assert_same(a:&RgbaImage,b:&RgbaImage) {
     }
 }
 
+fn button(o:&Overlay,command:Command) -> Point {
+    let bar = o.bar.as_ref().unwrap();
+    let r = bar.bounds();
+    (r.y..r.bottom()).flat_map(|y| (r.x..r.right()).map(move |x| (x,y)))
+        .find(|&p| bar.hit(p)==Some(command)).unwrap()
+}
+
+#[test]
+fn text_is_reselectable_and_scrubbing_commits_once() {
+    let mut o = overlay();
+    let target = dib();
+    drag(&mut o,(160,120),(160,120));
+    key(&mut o,VK_T);
+    let anchor = (632,200);
+    event(&mut o,|o| o.pointer(WM_LBUTTONDOWN,anchor,false));
+    assert_eq!(o.text_at.take(),Some(anchor));
+    o.finish_text(true,anchor,o.physical_style(),"待复核".into());
+    let id = o.selected_text.unwrap();
+    let color = button(&o,Command::Color(toolbar::COLORS[3]));
+    drag(&mut o,color,color);
+    assert_eq!(o.focused_text().unwrap().1.color,toolbar::COLORS[3]);
+    let first = button(&o,Command::Width(1));
+    let last = button(&o,Command::Width(7));
+    render(&mut o,&target);
+    event(&mut o,|o|o.pointer(WM_LBUTTONDOWN,first,false));
+    event(&mut o,|o|o.pointer(WM_MOUSEMOVE,(last.0,last.1+50),false));
+    assert_eq!(o.focused_text().unwrap().1.width,7);
+    event(&mut o,|o|o.pointer(WM_LBUTTONUP,last,false));
+    let partial = render(&mut o,&target);
+    o.damage.add(o.monitor.work);
+    assert_same(&partial,&render(&mut o,&target));
+    if let Some(path) = std::env::var_os("FLICKD_TEXT_PREVIEW") { partial.save(path).unwrap(); }
+    event(&mut o,|o| o.key(VK_Z,true,false,false));
+    let style = o.marks.text_info(id).unwrap().1;
+    assert_eq!((style.width,style.color),(3,toolbar::COLORS[3]));
+    key(&mut o,VK_V);
+    drag(&mut o,anchor,anchor);
+    assert_eq!(o.selected_text,Some(id));
+    event(&mut o,|o|o.pointer(WM_LBUTTONDBLCLK,anchor,false));
+    assert!(o.typing && o.confirmed.is_none());
+    o.finish_text(false,anchor,style,"中止编辑".into());
+    assert_eq!(o.marks.text_value(id).unwrap(),"待复核");
+    o.finish_text(true,anchor,style,"已复核".into());
+    assert_eq!(o.marks.text_value(id).unwrap(),"已复核");
+    key(&mut o,VK_DELETE);
+    assert!(o.marks.text_info(id).is_none());
+}
+
+#[test]
+fn native_edit_prints_over_frozen_pixels_not_an_opaque_white_box() {
+    use windows_sys::{Win32::Foundation::HWND,core::w};
+    unsafe extern "system" fn parent(hwnd:HWND,msg:u32,wp:usize,lp:isize) -> isize {
+        if msg == WM_CTLCOLOREDIT { return text::brush(wp as HDC); }
+        unsafe { DefWindowProcW(hwnd,msg,wp,lp) }
+    }
+    let mut o = overlay();
+    let target = dib();
+    drag(&mut o,(160,120),(160,120));
+    key(&mut o,VK_T);
+    let at = (325,204);
+    event(&mut o,|o|o.pointer(WM_LBUTTONDOWN,at,false));
+    let r = o.editor_rect.unwrap();
+    let bg = render(&mut o,&target);
+    let source = o.preview_dc();
+    let style = o.physical_style();
+    let value = "进度确认";
+    // This parent is NEVER shown and never takes focus. Print only our own
+    // native child into a memory DIB; no desktop, clipboard or keyboard I/O.
+    unsafe {
+        let class = WNDCLASSW { lpfnWndProc:Some(parent),lpszClassName:w!("FlickD.Test.Edit"),
+            hInstance:windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null()),..zeroed() };
+        assert_ne!(RegisterClassW(&class),0);
+        let hwnd = CreateWindowExW(0,class.lpszClassName,ptr::null(),WS_POPUP,0,0,W,H,
+            ptr::null_mut(),ptr::null_mut(),class.hInstance,ptr::null());
+        assert!(!hwnd.is_null());
+        let entry = Entry::open(hwnd,at,r,style,96,source,value).unwrap();
+        let dc = target.0.dc;
+        let saved = SaveDC(dc);
+        SetViewportOrgEx(dc,at.0,at.1,ptr::null_mut());
+        IntersectClipRect(dc,0,0,r.w-16,r.h-16);
+        SendMessageW(entry.hwnd(),WM_PRINTCLIENT,dc as usize,(PRF_CLIENT | PRF_ERASEBKGND) as isize);
+        RestoreDC(dc,saved);
+        let (_,_,actual) = entry.take();
+        DestroyWindow(hwnd);
+        UnregisterClassW(class.lpszClassName,class.hInstance);
+        assert_eq!(actual,value);
+        assert_ne!(GdiFlush(),0);
+        let image = crop_bgrx(slice::from_raw_parts(target.1,LEN),o.monitor.work,o.monitor.work,Action::Copy).unwrap().image;
+        if let Some(path) = std::env::var_os("FLICKD_EDIT_PREVIEW") { image.save(path).unwrap(); }
+        assert_ne!(bg.get_pixel(500,218).0,[255,255,255,255]);
+        assert_eq!(bg.get_pixel(500,218),image.get_pixel(500,218));
+        assert!((325..415).any(|x|(204..230).any(|y|image.get_pixel(x,y)!=bg.get_pixel(x,y))));
+    }
+}
+
 #[test]
 fn overlay_and_export_match_without_controls() {
     let mut o = overlay();
@@ -129,7 +224,7 @@ fn overlay_and_export_match_without_controls() {
     drag(&mut o,(656,168),(614,201));
     key(&mut o,VK_T);
     let style = o.physical_style();
-    o.marks.text((686,151),style,"重点检查".into());
+    let _ = o.marks.text((686,151),style,"重点检查".into());
     o.refresh_selection();
     key(&mut o,VK_A);
     let bar = o.bar.as_ref().unwrap();

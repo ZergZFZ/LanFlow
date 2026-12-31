@@ -27,7 +27,7 @@ fn preview_cancel_and_noop_preserve_redo() {
     m.cancel();
     drag(&mut m, Tool::Arrow, (4, 4), (4, 4));
     drag(&mut m, Tool::Eraser, (20, 20), (21, 21));
-    m.text((3, 4), STYLE, " \n\t".into());
+    assert_eq!(m.text((3, 4), STYLE, " \n\t".into()), None);
     m.clear();
     assert!(m.can_redo() && !m.can_undo() && !m.drawing());
     assert_eq!(m.dirty(), None);
@@ -173,10 +173,10 @@ fn short_and_diagonal_arrow_caps_fit_the_dirty_box() {
 fn multiline_text_has_measured_bounds_and_survives_clear() {
     let mut m = Marks::default();
     let at = (80, 50);
-    m.text(at, STYLE, "A&B".into());
+    assert_eq!(m.text(at, STYLE, "A&B".into()), Some(0));
     let one = m.items[0].bounds;
     let value = "A&B\n第二行";
-    m.text(at, STYLE, value.into());
+    assert_eq!(m.text(at, STYLE, value.into()), Some(1));
     m.clear();
     m.undo();
     let two = &m.items[1];
@@ -184,4 +184,98 @@ fn multiline_text_has_measured_bounds_and_survives_clear() {
     assert!(two.bounds.h > one.h && two.bounds.w >= one.w);
     let Kind::Text(text) = &two.kind else { panic!() };
     assert_eq!(String::from_utf16(text).unwrap(), value);
+}
+
+#[test]
+fn text_hit_and_preview_use_stack_indices_before_dirty_filtering() {
+    let mut m = Marks::default();
+    let at = (40, 40);
+    drag(&mut m, Tool::Line, (300, 300), (400, 400));
+    let lower = m.text(at, STYLE, "lower".into()).unwrap();
+    let upper = m.text(at, STYLE, "upper".into()).unwrap();
+    drag(&mut m, Tool::Mosaic, at, (100, 100));
+    assert_eq!(m.text_at(at), Some(upper));
+    assert_eq!(m.text_at((39, 40)), None);
+    let dirty = Rect::new(40, 40, 1, 1);
+    let preview: Vec<_> = m.paint_layers(dirty, Some(upper)).collect();
+    assert_eq!(preview.len(), 2);
+    assert!(std::ptr::eq(preview[0], &m.items[lower]));
+    assert!(matches!(preview[1].kind, Kind::Mosaic));
+    assert_eq!(m.paint_layers(dirty, Some(3)).count(), 3);
+    assert_eq!(m.paint_layers(dirty, None).count(), 3);
+    assert!(m.edit_text(upper, STYLE, Some(String::new())));
+    assert_eq!(m.text_at(at), Some(lower));
+    m.undo();
+    assert_eq!(m.text_at(at), Some(upper));
+    assert_eq!(m.text_value(upper).as_deref(), Some("upper"));
+    m.redo();
+    assert_eq!(m.text_at(at), Some(lower));
+    assert!(matches!(m.items[upper].kind, Kind::Mosaic));
+}
+
+#[test]
+fn text_replacement_remeasures_in_place_and_round_trips_history() {
+    let mut m = Marks::default();
+    let at = (50, 25);
+    let index = m.text(at, STYLE, "A".into()).unwrap();
+    let (old, _) = m.text_info(index).unwrap();
+    drag(&mut m, Tool::Line, (30, 10), (90, 10));
+    let value = "A&B\r\n第二行🦀";
+    assert!(m.edit_text(index, STYLE, Some(value.into())));
+    let (new, _) = m.text_info(index).unwrap();
+    assert_eq!((new.x, new.y), at);
+    assert!(new.h > old.h && new.w > old.w);
+    assert_eq!(m.text_at((new.x, old.bottom())), Some(index));
+    assert_eq!(m.text_at((new.x, new.bottom())), None);
+    let color = Style { color: 0x00bb33, ..STYLE };
+    assert!(m.edit_text(index, color, None));
+    assert_eq!(m.text_info(index), Some((new, color)));
+    assert_eq!(starts(&m), [at, (30, 10)]);
+    m.undo();
+    assert_eq!(m.text_info(index), Some((new, STYLE)));
+    m.undo();
+    assert_eq!(m.text_info(index), Some((old, STYLE)));
+    assert_eq!(m.text_value(index).as_deref(), Some("A"));
+    assert_eq!(m.text_at((old.x, old.bottom())), None);
+    m.redo();
+    m.redo();
+    assert_eq!(m.text_info(index), Some((new, color)));
+    assert_eq!(m.text_value(index).as_deref(), Some(value));
+    assert_eq!(starts(&m), [at, (30, 10)]);
+}
+
+#[test]
+fn slider_preview_and_noops_preserve_redo_until_one_size_commit() {
+    let mut m = Marks::default();
+    drag(&mut m, Tool::Number, (5, 5), (5, 5));
+    let index = m.text((10, 10), STYLE, "Hello".into()).unwrap();
+    let (old, _) = m.text_info(index).unwrap();
+    m.clear();
+    m.undo();
+    let depth = m.undo.len();
+    let large = Style { width: 15, ..STYLE };
+    for invalid in [0, usize::MAX] {
+        assert_eq!(m.text_info(invalid), None);
+        assert_eq!(m.text_value(invalid), None);
+        m.preview_style(invalid, large);
+        assert!(!m.edit_text(invalid, large, Some(String::new())));
+    }
+    assert!(!m.edit_text(index, STYLE, None));
+    assert!(!m.edit_text(index, STYLE, Some("Hello".into())));
+    m.preview_style(index, Style { width: 7, ..STYLE });
+    m.preview_style(index, large);
+    let (new, _) = m.text_info(index).unwrap();
+    assert!(new.h > old.h && new.w > old.w);
+    m.preview_style(index, STYLE);
+    assert_eq!(m.text_info(index), Some((old, STYLE)));
+    assert!(m.can_redo());
+    assert_eq!(m.undo.len(), depth);
+    assert!(m.edit_text(index, large, None));
+    assert!(!m.can_redo());
+    assert_eq!(m.undo.len(), depth + 1);
+    m.undo();
+    assert_eq!(m.text_info(index), Some((old, STYLE)));
+    m.redo();
+    assert_eq!(m.text_info(index), Some((new, large)));
+    assert_eq!(m.text_value(index).as_deref(), Some("Hello"));
 }

@@ -194,6 +194,8 @@ fn label(dc: HDC, rect: Rect, text: &str, color: u32) {
 }
 
 impl Overlay {
+    pub(super) fn preview_dc(&self) -> HDC { self.frame.back.dc }
+
     pub(super) fn paint(&mut self, target: HDC, dirty: RECT) -> bool {
         if target.is_null() { return false; }
         let dc = self.frame.back.dc;
@@ -253,7 +255,12 @@ impl Overlay {
                 let saved = unsafe { SaveDC(dc) };
                 if saved==0 { return false; }
                 unsafe { IntersectClipRect(dc,r.x,r.y,r.right(),r.bottom()); }
-                self.marks.paint(dc,r);
+                self.marks.paint_except(dc,r,if self.typing { self.selected_text } else { None });
+                if let Some(editor) = self.editor_rect {
+                    super::text::glass(dc,editor,self.style.color,self.monitor.dpi);
+                } else if let Some((bounds,_)) = self.focused_text() {
+                    super::text::outline(dc,bounds.expanded(self.monitor.px(4)),self.monitor.dpi);
+                }
                 unsafe { RestoreDC(dc,saved); }
             }
             let badge = self.monitor.badge(s, self.bar.as_ref().map(|b|b.bounds()));

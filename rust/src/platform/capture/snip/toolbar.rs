@@ -14,6 +14,7 @@ use super::{Action, Command, Style, Tool};
 
 // Win32 COLORREF (0x00BBGGRR), in the order of the number keys 1..6.
 pub(super) const COLORS: [u32; 6] = [0x4952ff, 0x36c5ff, 0x81d746, 0xff943b, 0xffffff, 0x181818];
+const STEPS: i32 = 12;
 
 const GROUPS: &[&[Command]] = &[
     &[Command::Tool(Tool::Select)],
@@ -38,6 +39,7 @@ struct Button {
 }
 
 pub(super) struct Toolbar {
+    monitor: Monitor,
     panel: Rect,
     tip: Rect,
     buttons: Vec<Button>,
@@ -75,14 +77,16 @@ impl Toolbar {
         // The main row stays nearest the selection. Keep each shorter row
         // centered, using the very same rectangles for rendering and input.
         for row in buttons.chunk_by_mut(|a, b| a.rect.y == b.rect.y) {
-            let dx = panel.x + (w - row[row.len() - 1].rect.right()) / 2;
+            let last = &row[row.len() - 1];
+            let tail = if last.command == Command::Width(STEPS) { readout(cell) } else { 0 };
+            let dx = panel.x + (w - last.rect.right() - tail) / 2;
             for button in row {
                 let r = &mut button.rect;
                 r.x += dx;
                 r.y = if down { panel.y + r.y } else { panel.bottom() - r.bottom() };
             }
         }
-        Self { panel, tip, buttons, cell }
+        Self { monitor, panel, tip, buttons, cell }
     }
 
     /// Invalidation and badge avoidance also cover the transient tooltip.
@@ -100,21 +104,42 @@ impl Toolbar {
         self.buttons.iter().find(|b| b.rect.contains(at)).map(|b| b.command)
     }
 
+    /// Only during capture of a width press: tolerate vertical drift and
+    /// clamp to the end stops without accidentally activating other tools.
+    pub fn drag_width(&self, at: Point) -> Option<Command> {
+        let first = self.buttons.iter().find(|b| b.command == Command::Width(1))?.rect;
+        let step = at.0.saturating_sub(first.x) / first.w;
+        Some(Command::Width(1 + step.clamp(0, STEPS - 1)))
+    }
+
+    fn display_size(&self, tool: Tool, width: i32) -> i32 {
+        if tool == Tool::Text {
+            // Match the editor's em height, even when the toolbar shrinks to fit.
+            self.monitor.px(width).clamp(1, 48) * 3 + 14
+        } else {
+            width
+        }
+    }
+
     fn px(&self, dip: i32) -> i32 {
         (self.cell * dip + 16) / 32
     }
 }
 
+fn readout(cell: i32) -> i32 { cell * 13 / 8 }
+
 // Lay out whole groups when possible; split only a group wider than one
 // usable row. A separator occupies its own gap, not a clickable button.
 fn arrange(width: i32, cell: i32, tool: Tool) -> (Vec<Button>, i32, i32) {
     let pad = cell / 8;
-    let gap = cell / 4;
     let limit = width - 2 * pad;
     let mut buttons = Vec::with_capacity(37);
     let (mut x, mut y, mut widest) = (0, pad, 0);
     let mut group = |commands: &[Command], step: i32, new_row: bool| {
-        if x > 0 && (new_row || x + gap + step * commands.len() as i32 > limit) {
+        let slider = matches!(commands[0], Command::Width(_));
+        let gap = if slider { cell * 3 / 4 } else { cell / 4 };
+        let tail = if slider { readout(cell) } else { 0 };
+        if x > 0 && (new_row || x + gap + step * commands.len() as i32 + tail > limit) {
             x = 0;
             y += cell;
         }
@@ -129,19 +154,20 @@ fn arrange(width: i32, cell: i32, tool: Tool) -> (Vec<Button>, i32, i32) {
             }
             buttons.push(Button { rect: Rect::new(x, y, step, cell), command, separator });
             x += step;
-            widest = widest.max(x);
+            widest = widest.max(x + tail);
         }
     };
     for commands in GROUPS {
         group(commands, cell, false);
     }
     if tool != Tool::Select {
-        let step = (cell * 3 / 4).max(1);
         let color = !matches!(tool, Tool::Mosaic | Tool::Eraser);
         if color {
-            group(&COLORS.map(Command::Color), step, true);
+            group(&COLORS.map(Command::Color), (cell * 15 / 16).max(1), true);
         }
-        let widths: [_; 12] = std::array::from_fn(|i| Command::Width(i as i32 + 1));
+        // Wrap between the two controls, never in the middle of a slider.
+        let step = (cell * 9 / 16).min((limit - readout(cell)) / STEPS).max(1);
+        let widths: [_; STEPS as usize] = std::array::from_fn(|i| Command::Width(i as i32 + 1));
         group(&widths, step, !color);
     }
     (buttons, widest + 2 * pad, y + cell + pad)

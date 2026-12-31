@@ -86,6 +86,8 @@ enum Gesture {
 enum Edit {
     Remove(Vec<usize>),
     Restore(Removed),
+    // Style-only changes leave the UTF-16 buffer in the document.
+    Text { index: usize, style: Style, bounds: Rect, value: Option<Vec<u16>> },
 }
 
 impl Edit {
@@ -100,6 +102,16 @@ impl Edit {
                     marks.insert(i, mark);
                 }
                 Self::Remove(indices)
+            }
+            Self::Text { index, mut style, mut bounds, mut value } => {
+                let mark = &mut marks[index];
+                let Kind::Text(text) = &mut mark.kind else { unreachable!() };
+                if let Some(next) = &mut value {
+                    std::mem::swap(text, next);
+                }
+                std::mem::swap(&mut mark.style, &mut style);
+                std::mem::swap(&mut mark.bounds, &mut bounds);
+                Self::Text { index, style, bounds, value }
             }
         }
     }
@@ -195,14 +207,65 @@ impl Marks {
         self.active.is_some()
     }
 
-    pub fn text(&mut self, at: Point, style: Style, value: String) {
+    pub fn text(&mut self, at: Point, style: Style, value: String) -> Option<usize> {
         self.cancel();
         if value.trim().is_empty() {
-            return;
+            return None;
         }
         let text: Vec<_> = value.encode_utf16().collect();
         let bounds = paint::measure(at, style, &text);
+        let index = self.items.len();
         self.commit(Mark { style, start: at, end: at, bounds, kind: Kind::Text(text) });
+        Some(index)
+    }
+
+    /// Indices refer to the current stack, not permanent IDs.
+    pub fn text_at(&self, at: Point) -> Option<usize> {
+        self.items.iter().rposition(|m| matches!(m.kind, Kind::Text(_)) && m.bounds.contains(at))
+    }
+
+    pub fn text_info(&self, index: usize) -> Option<(Rect, Style)> {
+        let mark = self.items.get(index)?;
+        matches!(mark.kind, Kind::Text(_)).then_some((mark.bounds, mark.style))
+    }
+
+    pub fn text_value(&self, index: usize) -> Option<String> {
+        let Kind::Text(text) = &self.items.get(index)?.kind else { return None };
+        String::from_utf16(text).ok()
+    }
+
+    fn text_change(&self, index: usize, style: Style, value: Option<String>) -> Option<Edit> {
+        // An eraser gesture can temporarily shift the indices under the caller.
+        if self.drawing() { return None; }
+        let mark = self.items.get(index)?;
+        let Kind::Text(text) = &mark.kind else { return None };
+        if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+            return Some(Edit::Remove(vec![index]));
+        }
+        let value = value.map(|v| v.encode_utf16().collect::<Vec<_>>()).filter(|v| v != text);
+        if value.is_none() && style == mark.style {
+            return None;
+        }
+        let bounds = if value.is_some() || style.width != mark.style.width {
+            paint::measure(mark.start, style, value.as_deref().unwrap_or(text))
+        } else {
+            mark.bounds
+        };
+        Some(Edit::Text { index, style, bounds, value })
+    }
+
+    /// Restore the original style before committing a slider drag with edit_text.
+    pub fn preview_style(&mut self, index: usize, style: Style) {
+        if let Some(edit) = self.text_change(index, style, None) {
+            edit.apply(&mut self.items);
+        }
+    }
+
+    pub fn edit_text(&mut self, index: usize, style: Style, value: Option<String>) -> bool {
+        let Some(edit) = self.text_change(index, style, value) else { return false };
+        self.undo.push(edit.apply(&mut self.items));
+        self.redo.clear();
+        true
     }
 
     pub fn undo(&mut self) {
@@ -268,8 +331,19 @@ impl Marks {
     }
 
     pub fn paint(&self, dc: HDC, dirty: Rect) {
+        self.paint_except(dc, dirty, None);
+    }
+
+    fn paint_layers(&self, dirty: Rect, skip: Option<usize>) -> impl Iterator<Item = &Mark> {
+        self.layers().enumerate().filter_map(move |(index, mark)| {
+            let hidden = skip == Some(index) && matches!(mark.kind, Kind::Text(_));
+            (!hidden && mark.bounds.overlaps(dirty)).then_some(mark)
+        })
+    }
+
+    pub fn paint_except(&self, dc: HDC, dirty: Rect, skip: Option<usize>) {
         if !dc.is_null() && dirty.w > 0 && dirty.h > 0 {
-            paint::replay(dc, dirty, self.layers().filter(|m| m.bounds.overlaps(dirty)));
+            paint::replay(dc, dirty, self.paint_layers(dirty, skip));
         }
     }
 }

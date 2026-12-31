@@ -1,8 +1,10 @@
 //! A settings session owns its draft and controls. Only Save hands values to Launcher.
+mod movement;
 mod pages;
 mod shortcut;
 
 use crate::{launcher::Launcher, panel::Palette, prefs::Prefs};
+use movement::Movement;
 use shortcut::Shortcut;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -28,14 +30,15 @@ pub struct Settings {
     startup: bool,
     hotkey: Entity<InputState>,
     capture_hotkey: Entity<InputState>,
-    recording: Option<Shortcut>,
+    recording: Option<shortcut::Recording>,
     record_focus: [FocusHandle; 2],
     icon_size: Entity<SliderState>,
     opacity: Entity<SliderState>,
     focus: FocusHandle,
     save_focus: FocusHandle,
     scroll: ScrollHandle,
-    _subscriptions: [Subscription; 7],
+    movement: Movement,
+    _subscriptions: [Subscription; 8],
 }
 
 impl Settings {
@@ -43,8 +46,24 @@ impl Settings {
         (self.page == Page::Appearance).then(|| self.opacity.read(cx).value().end() as u8)
     }
 
+    pub(crate) fn preview_palette(&self) -> Option<Palette> {
+        (self.page == Page::Appearance).then(|| Palette::themed(self.draft.dark,self.draft.accent))
+    }
+
+    pub(crate) fn preview_layout(&self, cx: &App) -> Option<(u8, u8, bool)> {
+        (self.page == Page::Layout).then(|| (
+            self.draft.density, self.icon_size.read(cx).value().end() as u8, self.draft.labels,
+        ))
+    }
+
     pub(crate) fn smoke_page(&mut self, index: usize) {
         self.select_page(PAGES[index].0);
+    }
+
+    pub(crate) fn smoke_peek(&mut self, win:&Window, open:bool) {
+        assert!(matches!(self.page,Page::Appearance | Page::Layout));
+        self.movement.peek(win.viewport_size());
+        assert_eq!(self.movement.offset.x < px(0.),open);
     }
 
     fn select_page(&mut self, page: Page) {
@@ -75,7 +94,7 @@ impl Settings {
     fn values(&self, cx: &App) -> Prefs {
         let mut next = self.draft.clone();
         next.hotkey = self.hotkey.read(cx).value().trim().to_owned();
-        next.capture_hotkey = self.capture_hotkey.read(cx).value().trim().to_owned();
+        next.set_capture_input(self.capture_hotkey.read(cx).value().trim());
         next.icon_size = self.icon_size.read(cx).value().end() as u8;
         next.opacity = self.opacity.read(cx).value().end() as u8;
         next
@@ -88,9 +107,10 @@ impl Launcher {
         let mut draft = self.prefs.clone();
         draft.dark = self.dark;
         let hotkey = cx.new(|cx| InputState::new(win, cx)
-            .default_value(draft.hotkey.clone()).placeholder("留空以禁用面板快捷键"));
+            .default_value(draft.hotkey.clone()).placeholder("已停用 · 输入或录入快捷键"));
         let capture_hotkey = cx.new(|cx| InputState::new(win, cx)
-            .default_value(draft.capture_hotkey.clone()).placeholder("例如 Ctrl+Alt+S"));
+            .default_value(draft.capture_binding().unwrap_or_default().to_owned())
+            .placeholder("已停用 · 输入或录入快捷键"));
         let icon_size = cx.new(|_| SliderState::new().min(32.).max(64.).default_value(draft.icon_size as f32));
         let opacity = cx.new(|_| SliderState::new().min(35.).max(95.).default_value(draft.opacity as f32));
         let slider_changed = |this: &mut Self, _: Entity<SliderState>, _: &SliderEvent, cx: &mut Context<Self>| {
@@ -112,7 +132,16 @@ impl Launcher {
             cx.on_blur(&record_focus[0], win, |this, _, cx| { this.stop_recording(Some(Shortcut::Panel), cx); }),
             cx.on_blur(&record_focus[1], win, |this, _, cx| { this.stop_recording(Some(Shortcut::Capture), cx); }),
             cx.observe_window_activation(win, |this, win, cx| {
-                if !win.is_window_active() { this.stop_recording(None, cx); }
+                if !win.is_window_active() {
+                    if let Some(s) = &mut this.settings { s.movement.release(); }
+                    this.stop_recording(None, cx);
+                }
+            }),
+            cx.observe_window_bounds(win, |this, win, cx| {
+                if let Some(s) = &mut this.settings {
+                    s.movement.resize(win.viewport_size());
+                    cx.notify();
+                }
             }),
         ];
         let focus = cx.focus_handle();
@@ -121,7 +150,7 @@ impl Launcher {
             page: Page::General, draft, startup: self.startup, hotkey, capture_hotkey,
             recording: None, record_focus, icon_size, opacity,
             focus, save_focus: cx.focus_handle().tab_stop(true), scroll: ScrollHandle::new(),
-            _subscriptions: subscriptions,
+            movement: Movement::default(), _subscriptions: subscriptions,
         });
         self.message.clear();
         cx.notify();
@@ -147,7 +176,7 @@ impl Launcher {
         // Windows startup isn't a preference. Discard any pending change, never opt in.
         s.startup = self.startup;
         s.hotkey.update(cx, |v, cx| v.set_value(s.draft.hotkey.clone(), win, cx));
-        s.capture_hotkey.update(cx, |v, cx| v.set_value(s.draft.capture_hotkey.clone(), win, cx));
+        s.capture_hotkey.update(cx, |v, cx| v.set_value(s.draft.capture_binding().unwrap_or_default().to_owned(), win, cx));
         s.icon_size.update(cx, |v, cx| v.set_value(s.draft.icon_size as f32, win, cx));
         s.opacity.update(cx, |v, cx| v.set_value(s.draft.opacity as f32, win, cx));
         if s.page == Page::Appearance {
@@ -195,8 +224,8 @@ impl Launcher {
             .child(ui.footer());
 
         div().id("settings-modal").absolute().top_0().left_0().size_full().occlude()
-            .when(s.page != Page::Appearance, |el| el.bg(rgba(0x090e2078)))
-            .flex().items_center().justify_center().p(px(14.))
+            .when(!matches!(s.page, Page::Appearance | Page::Layout), |el| el.bg(rgba(0x090e2078)))
+            .flex().items_center().justify_center().p(movement::MARGIN)
             .track_focus(&s.focus).tab_group().key_context("Input")
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
                 // InputState::escape clears the marked range. Check before it bubbles.
@@ -212,7 +241,9 @@ impl Launcher {
             .on_action(cx.listener(|this, _: &input::OutdentInline, win, cx| {
                 if let Some(s) = &this.settings && !this.saving { s.tab(true, win, cx); }
             }))
-            .child(div().size_full().max_w(px(736.)).max_h(px(506.)).flex().overflow_hidden()
+            .child(ui.drag_events())
+            .child(div().size_full().max_w(movement::WIDTH).max_h(movement::HEIGHT).flex().overflow_hidden()
+                .relative().left(s.movement.offset.x).top(s.movement.offset.y)
                 .bg(c.sheet).border_1().border_color(c.line).rounded(px(20.)).shadow_xl()
                 .text_color(c.ink).text_size(px(13.)).line_height(px(20.))
                 .child(ui.rail()).child(main))
@@ -272,7 +303,7 @@ impl Ui<'_, '_> {
         });
         div().w(px(138.)).h_full().flex_none().flex().flex_col().px(px(10.)).gap_1()
             .bg(c.base).border_r_1().border_color(c.line)
-            .child(div().flex().items_center().h(px(55.)).px_3().text_size(px(18.))
+            .child(self.drag_handle().flex().items_center().flex_none().h(px(55.)).px_3().text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD).child("设置"))
             .children(nav).child(div().flex_1())
             .child(self.button("settings-reset").mb(px(14.)).gap_2().text_size(px(12.)).text_color(c.soft)
@@ -282,8 +313,20 @@ impl Ui<'_, '_> {
 
     fn header(&self) -> Div {
         let title = PAGES[self.s.page as usize].1;
-        div().h(px(58.)).flex_none().flex().items_center().justify_between().pl(px(22.)).pr(px(14.))
-            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+        div().h(px(58.)).flex_none().flex().items_center().pr(px(14.))
+            .child(self.drag_handle().flex_1().min_w_0().h_full().flex().items_center().pl(px(22.)).gap_3()
+                .child(div().flex_none().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().flex_1().min_w_0().truncate().text_right().pr(px(14.)).text_size(px(12.))
+                    .text_color(self.c.soft).child("拖动查看预览 · 双击复位")))
+            .when(matches!(self.s.page,Page::Layout | Page::Appearance), |el|el.child(
+                self.button("settings-peek").px_2().text_size(px(12.)).text_color(self.c.accent)
+                    .child(if self.s.movement.offset == Point::default() { "移开预览" } else { "回到中央" })
+                    .on_click(self.cx.listener(|this,_,win,cx| {
+                        if let Some(s) = &mut this.settings {
+                            s.movement.peek(win.viewport_size());
+                            cx.notify();
+                        }
+                    }))))
             .child(self.button("settings-close").w(px(34.)).text_color(self.c.soft).child(glyph("\u{e8bb}", 13.))
                 .on_click(self.cx.listener(|this, _, win, cx| this.close_settings(win, cx))))
     }

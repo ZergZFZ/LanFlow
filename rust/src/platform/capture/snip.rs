@@ -12,6 +12,7 @@ mod targets;
 mod text;
 mod interaction;
 mod repaint;
+mod editing;
 
 use std::{cell::RefCell, io, mem::zeroed, ptr, thread};
 use windows_sys::{
@@ -45,7 +46,7 @@ use text::Entry;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Tool { Select, Rectangle, Ellipse, Arrow, Line, Pen, Highlight, Mosaic, Number, Text, Eraser }
 
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Style { color: u32, width: i32 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -74,6 +75,7 @@ struct Overlay {
     bar: Option<Toolbar>,
     hide_tools: bool,
     pressed: Option<Command>,
+    width_start: Option<(Style, Option<Style>)>,
     targets: Targets,
     level: u8,
     at: Point,
@@ -81,6 +83,8 @@ struct Overlay {
     pending_click: Option<Point>,
     marks: Marks,
     text_at: Option<Point>,
+    selected_text: Option<usize>,
+    editor_rect: Option<Rect>,
     typing: bool,
     wheel: i32,
     damage: repaint::Damage,
@@ -194,11 +198,8 @@ fn run() -> Result<Option<Shot>, String> {
                         let commit = (submit && msg.wParam == VK_RETURN as usize) || (outside && msg.message == WM_LBUTTONDOWN);
                         let finished = edit.take().unwrap().take();
                         OVERLAY.with_borrow_mut(|state| if let Some(o) = state {
-                            o.typing = false;
                             let (at,style,value) = finished;
-                            if commit && !value.trim().is_empty() { o.marks.text(at,style,value); }
-                            o.rebuild_bar();
-                            o.refresh_selection();
+                            o.finish_text(commit,at,style,value);
                         });
                         InvalidateRect(hwnd,ptr::null(),0);
                         // Don't forward the same click to the newly restored toolbar.
@@ -209,10 +210,17 @@ fn run() -> Result<Option<Shot>, String> {
                 DispatchMessageW(&msg);
                 let request = OVERLAY.with_borrow_mut(|s| {
                     let o = s.as_mut()?;
-                    Some((o.text_at.take()?,o.selection.ready()?,o.physical_style(),o.monitor.dpi))
+                    let at = o.text_at.take()?;
+                    let value = o.selected_text.and_then(|id|o.marks.text_value(id)).unwrap_or_default();
+                    let style = o.focused_text().map_or_else(|| o.physical_style(),|(_,s)|s);
+                    Some((at,o.editor_rect?,style,o.monitor.dpi,value))
                 });
-                if let Some((at,selection,style,dpi)) = request {
-                    edit = Some(Entry::open(hwnd,at,selection,style,dpi)?);
+                if let Some((at,rect,style,dpi,value)) = request {
+                    // Finish painting the frozen background without the old text
+                    // before giving its tinted pixels to the native IME editor.
+                    UpdateWindow(hwnd);
+                    let dc = OVERLAY.with_borrow(|s|s.as_ref().unwrap().preview_dc());
+                    edit = Some(Entry::open(hwnd,at,rect,style,dpi,dc,&value)?);
                 }
             },
         }
@@ -229,6 +237,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     // are relative to the top-left of the virtual desktop, not the primary.
     unsafe {
         match msg {
+            WM_CTLCOLOREDIT => return text::brush(wp as _),
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
@@ -275,6 +284,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_CAPTURECHANGED => {
+                let cancelled = OVERLAY.with_borrow_mut(|s| {
+                    let o = s.as_mut()?;
+                    o.pressed = None;
+                    o.width_start?;
+                    o.end_width(false);
+                    Some(())
+                });
+                if cancelled.is_some() { InvalidateRect(hwnd,ptr::null(),0); }
                 if OVERLAY.with_borrow(|s| s.as_ref().is_some_and(|o| o.dragging())) {
                     PostQuitMessage(0);
                 }

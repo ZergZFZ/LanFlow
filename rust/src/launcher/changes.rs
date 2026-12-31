@@ -133,6 +133,18 @@ impl Launcher {
                 cx.notify();
             }).unwrap();
             Timer::after(Duration::from_millis(150)).await;
+            if matches!(page,2 | 3) {
+                for open in [true,false] {
+                    view.update_in(cx, |app,win,cx| {
+                        let s = app.settings.as_mut().unwrap();
+                        s.smoke_peek(win,open);
+                        assert_eq!(s.preview_layout(cx).is_some(),page==3);
+                        assert_eq!(s.preview_palette().is_some(),page==2);
+                        cx.notify();
+                    }).unwrap();
+                    Timer::after(Duration::from_millis(100)).await;
+                }
+            }
         }
         view.update_in(cx, |app,win,cx| {
             assert!(app.settings.is_some());

@@ -49,12 +49,14 @@ impl Prefs {
         self.capture_key.then_some(self.capture_hotkey.as_str())
     }
 
-    pub(crate) fn normalize_capture(value: &str) -> Result<String, String> {
+    // Only the active binding appears in the editor. An empty field turns it
+    // off without discarding a legacy user's last saved screenshot shortcut.
+    pub(crate) fn set_capture_input(&mut self, value: &str) {
         let value = value.trim();
-        if value.is_empty() || value.contains([',', '，']) {
-            return Err("截图快捷键需要组合键，例如 Ctrl+Alt+S。要停用请关闭截图开关。".into());
+        self.capture_key = !value.is_empty();
+        if self.capture_key {
+            self.capture_hotkey = value.to_owned();
         }
-        Hotkey::normalize(value).map_err(|e| format!("截图快捷键：{e}"))
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
@@ -64,7 +66,7 @@ impl Prefs {
         }
         let panel = if self.hotkey.trim().is_empty() { String::new() }
             else { Hotkey::normalize(self.hotkey.trim()).map_err(|e| format!("面板快捷键：{e}"))? };
-        let capture = Self::normalize_capture(&self.capture_hotkey)?;
+        let capture = Hotkey::normalize(self.capture_hotkey.trim()).map_err(|e| format!("截图快捷键：{e}"))?;
         if self.capture_key && panel == capture {
             return Err(format!("截图和面板不能共用 {capture}，请更换其中一个快捷键。"));
         }
@@ -119,7 +121,24 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_requires_a_chord_and_conflicts_only_while_enabled() {
+    fn screenshot_input_enables_on_edit_and_preserves_last_binding_on_clear() {
+        let mut prefs = Prefs::default();
+        for (value, expected) in [(" Ctrl，Ctrl ", "Ctrl,Ctrl"), ("F24", "F24"), ("PrtSc", "PrintScreen")] {
+            prefs.set_capture_input(value);
+            prefs.validate().unwrap();
+            assert_eq!(prefs.capture_binding(), Some(expected));
+            prefs.set_capture_input("  ");
+            prefs.validate().unwrap();
+            assert_eq!(prefs.capture_binding(), None);
+            assert_eq!(prefs.capture_hotkey, expected);
+        }
+        prefs.hotkey = "control,ctrl".into();
+        prefs.set_capture_input("Ctrl，Ctrl");
+        assert!(prefs.validate().unwrap_err().contains("不能共用"));
+    }
+
+    #[test]
+    fn screenshot_requires_a_valid_key_and_conflicts_only_while_enabled() {
         let mut prefs = Prefs { hotkey: "alt + control + s".into(), ..Prefs::default() };
         prefs.validate().unwrap(); // Legacy panel-only configuration must still load.
         prefs.capture_key = true;
@@ -129,7 +148,7 @@ mod tests {
         assert_eq!(prefs, original);
         prefs.hotkey.clear();
         prefs.validate().unwrap();
-        for invalid in ["", "s", "Ctrl+", "Ctrl+Ctrl+A", "Shift,Shift", "Ctrl，Ctrl", "Alt+F25"] {
+        for invalid in ["", "s", "Ctrl+", "Ctrl+Ctrl+A", "Shift,Alt", "Win，Win", "Alt+F25"] {
             prefs.capture_hotkey = invalid.into();
             assert!(prefs.validate().unwrap_err().contains("截图"), "{invalid}");
         }

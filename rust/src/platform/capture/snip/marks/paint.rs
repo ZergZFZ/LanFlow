@@ -267,7 +267,7 @@ fn font(dc: HDC, size: i32, weight: u32) -> Option<Selected> {
     })
 }
 
-// Resolve explicit multiline layout once on insertion, not per mouse move.
+// Resolve explicit multiline layout only on insertion, text or size changes.
 pub(super) fn measure((x, y): Point, style: Style, text: &[u16]) -> Rect {
     let fallback = Rect::new(x, y, 32768, 32768);
     let Some(dc) = MemoryDc::new(ptr::null_mut()) else { return fallback };

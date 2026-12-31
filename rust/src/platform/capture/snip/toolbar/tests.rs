@@ -78,13 +78,52 @@ fn style_keys_follow_tool_capabilities_and_shortcuts() {
         for (i, color) in COLORS.into_iter().enumerate() {
             let cmd = Command::Color(color);
             assert_eq!(has(cmd), matches!(tool, Tool::Pen | Tool::Text));
-            assert!(paint::hint(cmd).ends_with(&(i + 1).to_string()));
+            assert!(bar.hint(tool, cmd).ends_with(&(i + 1).to_string()));
         }
         for width in 1..=12 {
             assert_eq!(has(Command::Width(width)), tool != Tool::Select);
         }
-        assert!(paint::hint(Command::Width(12)).contains("[ ]"));
-        assert!(paint::hint(Command::Output(Action::Copy)).contains("Ctrl+C"));
-        assert!(paint::hint(Command::Output(Action::Pin)).contains("F3"));
+        assert!(bar.hint(tool, Command::Width(12)).contains("[ ]"));
+        assert!(bar.hint(tool, Command::Output(Action::Copy)).contains("Ctrl+C"));
+        assert!(bar.hint(tool, Command::Output(Action::Pin)).contains("F3"));
+    }
+}
+
+#[test]
+fn slider_stays_contiguous_and_captured_drag_clamps_to_its_ends() {
+    for (w, h, dpi) in [(1920, 1080, 96), (790, 630, 144), (410, 800, 192), (240, 160, 384)] {
+        let work = Rect::new(-w, -h / 2, w, h);
+        let m = Monitor { work, dpi };
+        assert_eq!(Toolbar::new(m, work, Tool::Select).drag_width((0, 0)), None);
+        for tool in [Tool::Pen, Tool::Text, Tool::Eraser, Tool::Mosaic] {
+            let bar = Toolbar::new(m, work, tool);
+            let first = key(&bar, Command::Width(1));
+            for n in 1..=12 {
+                let cmd = Command::Width(n);
+                let r = key(&bar, cmd);
+                assert_eq!(r.y, first.y);
+                assert_eq!(r.x, first.x + first.w * (n - 1));
+                for x in r.x..r.right() {
+                    assert_eq!(bar.hit((x, r.y)), Some(cmd));
+                    assert_eq!(bar.drag_width((x, work.bottom())), Some(cmd));
+                }
+            }
+            let last = key(&bar, Command::Width(12));
+            assert!(last.right() + readout(bar.cell) <= bar.panel.right());
+            assert_eq!(bar.hit((last.right(), last.y)), None);
+            assert_eq!(bar.drag_width((work.x, 0)), Some(Command::Width(1)));
+            assert_eq!(bar.drag_width((work.right(), 0)), Some(Command::Width(12)));
+        }
+    }
+}
+
+#[test]
+fn text_readout_uses_physical_em_not_the_collapsed_toolbar_scale() {
+    let work = Rect::new(0, 0, 240, 160);
+    for (dpi, width, em) in [(96, 1, 17), (144, 3, 29), (192, 12, 86), (768, 12, 158)] {
+        let bar = Toolbar::new(Monitor { work, dpi }, work, Tool::Text);
+        assert_eq!(bar.display_size(Tool::Text, width), em);
+        assert!(bar.hint(Tool::Text, Command::Width(width)).starts_with(&format!("字号 {em} px")));
+        assert_eq!(bar.display_size(Tool::Pen, width), width);
     }
 }

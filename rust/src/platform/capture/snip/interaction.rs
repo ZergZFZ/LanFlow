@@ -15,6 +15,7 @@ impl Overlay {
             tool: Tool::Select, style: Style { color: toolbar::COLORS[0], width: 3 },
             selection: Selection::default(), marks: Marks::default(),
             hover:None, bar:None, hide_tools:false, pressed:None, text_at:None, typing:false,
+            selected_text:None, width_start:None, editor_rect:None,
             confirmed:None, color:None, quit:false, pending_click:None,
         }
     }
@@ -47,6 +48,9 @@ impl Overlay {
     }
     fn command(&mut self, command: Command) {
         if self.dragging() || self.typing { return; }
+        if matches!(command,Command::Tool(_) | Command::Undo | Command::Redo | Command::Clear) {
+            self.focus_text(None);
+        }
         match command {
             Command::Tool(tool) => self.tool = if self.tool == tool { Tool::Select } else { tool },
             Command::Color(c) => self.style.color = c,
@@ -57,13 +61,18 @@ impl Overlay {
             Command::Output(action) => self.confirmed = self.selection.ready().map(|s| (s,action)),
             Command::Cancel => self.quit = true,
         }
+        if matches!(command,Command::Color(_) | Command::Width(_)) {
+            self.restyle_text(matches!(command,Command::Color(_)));
+        }
         if matches!(command,Command::Undo | Command::Redo | Command::Clear) { self.refresh_selection(); }
         self.rebuild_bar();
         if let Some(b) = &self.bar { self.damage.add(b.bounds()); }
     }
     pub(super) fn escape(&mut self) {
+        if self.width_start.is_some() { self.end_width(false); return; }
         self.pressed = None;
         if self.pending_click.take().is_some() { return; }
+        if self.selected_text.is_some() { self.focus_text(None); return; }
         if self.marks.drawing() { self.marks.cancel(); self.refresh_selection(); }
         else if self.selection.pressed() { self.selection.cancel(); }
         else if self.tool != Tool::Select { self.tool = Tool::Select; }
@@ -90,6 +99,11 @@ impl Overlay {
         self.at = at;
         if self.typing { return; }
         self.hover = self.bar.as_ref().and_then(|bar| bar.hit(at));
+        if self.width_start.is_some() {
+            self.preview_width(at);
+            if msg == WM_LBUTTONUP { self.end_width(true); }
+            return;
+        }
         if let Some(command) = self.pressed {
             if msg == WM_LBUTTONUP {
                 self.pressed = None;
@@ -123,13 +137,20 @@ impl Overlay {
             }
             if self.bar.as_ref().is_some_and(|bar| bar.contains(at)) {
                 self.pressed = self.hover;
+                if matches!(self.hover,Some(Command::Width(_))) { self.start_width(at); }
                 return;
             }
             if self.selection.ready().is_some_and(|s| s.contains(at)) {
+                if matches!(self.tool,Tool::Text | Tool::Select) && let Some(id) = self.marks.text_at(at) {
+                    self.focus_text(Some(id));
+                    if msg == WM_LBUTTONDBLCLK {
+                        self.begin_text(at);
+                    }
+                    return;
+                }
                 if self.tool == Tool::Text {
-                    self.text_at = Some(at);
-                    self.typing = true;
-                    self.rebuild_bar();
+                    self.focus_text(None);
+                    self.begin_text(at);
                     return;
                 }
                 if self.tool != Tool::Select {
@@ -139,6 +160,7 @@ impl Overlay {
                 }
                 if msg == WM_LBUTTONDBLCLK { self.command(Command::Output(Action::Copy)); return; }
             }
+            self.focus_text(None);
             self.tool = Tool::Select;
             self.selection.press(at,self.monitor.px(5));
             self.rebuild_bar();
@@ -162,7 +184,7 @@ impl Overlay {
         }
     }
     pub(super) fn scroll(&mut self, delta:i32) {
-        if self.dragging() || self.typing { return; }
+        if self.dragging() || self.typing || self.pressed.is_some() { return; }
         self.wheel += delta;
         let step = self.wheel / 120;
         self.wheel %= 120;
@@ -176,6 +198,11 @@ impl Overlay {
         if self.typing { return; }
         if vk == VK_ESCAPE && !repeat { self.escape(); return; }
         if self.dragging() || self.pressed.is_some() { return; }
+        if vk == VK_DELETE && let Some(id) = self.selected_text.take() {
+            self.marks.edit_text(id,self.physical_style(),Some(String::new()));
+            self.refresh_selection();
+            return;
+        }
         if vk == VK_C && !ctrl && !shift && self.loupe_visible() {
             self.color = Some(lens::hex(self.frame.color_at(self.at)));
             return;
@@ -196,6 +223,7 @@ impl Overlay {
             return;
         }
         if let Some(delta) = direction(vk,shift) {
+            self.focus_text(None);
             self.selection.nudge(self.bounds(),delta);
             self.rebuild_bar();
             return;
