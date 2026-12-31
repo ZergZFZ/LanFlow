@@ -1,6 +1,6 @@
 [package]
 name = "flickd-preview"
-version = "3.0.0-alpha.1"
+version = "3.0.0-alpha.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -14,6 +14,7 @@ image = { version = "0.25", default-features = false, features = ["ico", "png", 
 pinyin = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation", "Win32_UI_Shell", "Win32_Graphics_Gdi",
     "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_Storage_FileSystem",

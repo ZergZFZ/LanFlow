@@ -9,7 +9,9 @@ fn smoke_preview() {
 }
 
 fn run(args: &[&str]) {
+    let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
     let mut app = Command::new(env!("CARGO_BIN_EXE_flickd-preview"))
+        .env("TMP", dir.path()).env("TEMP", dir.path())
         .args(args).spawn().unwrap();
     let start = Instant::now();
     loop {

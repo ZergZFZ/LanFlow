@@ -1,3 +1,6 @@
+mod edit;
+pub use edit::Edit;
+
 use pinyin::ToPinyin;
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,12 +16,16 @@ pub struct Workspace {
     pub groups: Vec<String>,
     pub items: Vec<Item>,
     pub notice: String,
+    // Only the demo lacks a backing document. Never serialize the display projection.
+    document: Option<Value>,
+    source_dir: PathBuf,
 }
 
 #[derive(Debug)]
 pub struct Item {
     pub name: String,
     pub path: String,
+    pub aliases: String,
     pub group: usize,
     pub enabled: bool,
     pub icon: Option<String>,
@@ -26,6 +33,8 @@ pub struct Item {
     launch_allowed: bool,
     labels: Vec<Label>,
     path_key: String,
+    // Index within the original group, independent of display and search order.
+    position: usize,
 }
 
 #[derive(Debug)]
@@ -74,7 +83,7 @@ fn initials(text: &str) -> String {
 }
 
 impl Item {
-    fn new(raw: WpfItem, group: usize, directory: &Path) -> Self {
+    fn new(raw: WpfItem, group: usize, position: usize, directory: &Path) -> Self {
         let raw_name = raw.name.as_deref().map(str::trim).unwrap_or_default();
         let mut name = raw_name;
         for suffix in [".lnk", ".desktop"] {
@@ -95,12 +104,8 @@ impl Item {
         if !raw_name.is_empty() && raw_name != name {
             labels.push(Label::new(raw_name, 7));
         }
-        for alias in raw
-            .aliases
-            .as_deref()
-            .unwrap_or_default()
-            .split([',', '，', '、', ';', '；'])
-        {
+        let aliases = raw.aliases.unwrap_or_default();
+        for alias in aliases.split([',', '，', '、', ';', '；']) {
             if !alias.trim().is_empty() {
                 labels.push(Label::new(alias.trim(), 6));
             }
@@ -127,7 +132,9 @@ impl Item {
             name: name.to_owned(),
             path_key: path.to_lowercase().replace('/', "\\"),
             path,
+            aliases,
             group,
+            position,
             enabled: launch_allowed,
             icon,
             use_count: raw.use_count.max(0),
@@ -143,14 +150,19 @@ impl Item {
         if !self.enabled || !self.launch_allowed {
             return None;
         }
-        let target = safe_target(&self.path)?;
-        let path = Path::new(&self.path);
-        let metadata = fs::metadata(path).ok()?;
-        if metadata.is_dir() || (target == Target::FileOrDirectory && metadata.is_file()) {
-            Some(path)
-        } else {
-            None
-        }
+        existing_target(&self.path).ok()?;
+        Some(Path::new(&self.path))
+    }
+}
+
+// Probe only on explicit activation or when accepting a new target, never on import.
+fn existing_target(text: &str) -> Result<fs::Metadata, String> {
+    let target = safe_target(text).ok_or("请使用支持的本地绝对路径，不支持命令、脚本或网址")?;
+    let metadata = fs::metadata(text).map_err(|error| format!("路径不存在或无法访问：{error}"))?;
+    if metadata.is_dir() || (target == Target::FileOrDirectory && metadata.is_file()) {
+        Ok(metadata)
+    } else {
+        Err("不支持此文件类型".into())
     }
 }
 
@@ -275,18 +287,20 @@ fn fold_keys(value: &mut Value) {
     }
 }
 
-fn decode(bytes: &[u8]) -> serde_json::Result<WpfConfig> {
-    let mut value = json_value(bytes)?;
+fn decode(mut value: Value) -> Result<WpfConfig, String> {
     fold_keys(&mut value);
-    if let Some(groups) = value.get_mut("groups").and_then(Value::as_array_mut) {
-        for group in groups {
-            fold_keys(group);
-            if let Some(items) = group.get_mut("items").and_then(Value::as_array_mut) {
-                items.iter_mut().for_each(fold_keys);
+    let groups = value.get_mut("groups").and_then(Value::as_array_mut).ok_or("缺少 groups 数组")?;
+    for group in groups {
+        fold_keys(group);
+        let items = group.get_mut("items").and_then(Value::as_array_mut).ok_or("缺少 items 数组")?;
+        for item in items {
+            if !item.is_object() {
+                return Err("项目必须是 JSON 对象".into());
             }
+            fold_keys(item);
         }
     }
-    serde_json::from_value(value)
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -295,6 +309,11 @@ fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn appdata() -> Result<PathBuf, String> {
+    env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
+        .ok_or_else(|| "APPDATA 不可用，无法定位 FlickD WPF 配置".into())
 }
 
 fn default_source(appdata: &Path) -> (PathBuf, Option<&'static str>) {
@@ -310,14 +329,45 @@ fn default_source(appdata: &Path) -> (PathBuf, Option<&'static str>) {
             });
             match custom {
                 Some(directory) => (directory.join("config.json"), None),
-                None => (fallback, Some("自定义配置位置无效，已尝试默认目录")),
+                None => (fallback, Some("自定义配置位置无效")),
             }
         }
-        Err(_) => (fallback, Some("无法读取自定义配置位置，已尝试默认目录")),
+        Err(_) => (fallback, Some("无法读取自定义配置位置")),
     }
 }
 
 impl Workspace {
+    pub fn empty() -> Self {
+        Self {
+            groups: Vec::new(),
+            items: Vec::new(),
+            notice: "Rust 工作区".into(),
+            document: Some(serde_json::json!({"configVersion": 1, "groups": []})),
+            source_dir: PathBuf::new(),
+        }
+    }
+
+    /// Seed a new Rust workspace without initializing, migrating or writing WPF files.
+    pub fn seed() -> Result<Self, String> {
+        Self::seed_from(&appdata()?)
+    }
+
+    fn seed_from(appdata: &Path) -> Result<Self, String> {
+        let (source, warning) = default_source(appdata);
+        if let Some(warning) = warning {
+            return Err(format!("{warning}，无法导入 WPF 配置"));
+        }
+        let Some(bytes) = read_optional(&source)
+            .map_err(|error| format!("读取 WPF 配置失败：{error}（{}）", source.display()))?
+        else {
+            return Ok(Self::empty());
+        };
+        let mut data = Self::from_bytes(&bytes, source.parent().unwrap_or(appdata))
+            .map_err(|error| format!("WPF 配置 JSON 无效：{error}（{}）", source.display()))?;
+        data.notice = "WPF 配置 · 修改将另存为 Rust 工作区".into();
+        Ok(data)
+    }
+
     /// Load an explicit JSON file or directory, or resolve the default WPF locator.
     /// This does not migrate, initialize, or otherwise change any configuration.
     pub fn load(path: Option<&Path>) -> Result<Self, String> {
@@ -330,49 +380,63 @@ impl Workspace {
                 };
                 (if path.is_dir() { path.join("config.json") } else { path }, None)
             }
-            None => {
-                let appdata = env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
-                    .ok_or("APPDATA 不可用，无法定位 FlickD WPF 配置")?;
-                default_source(&appdata)
-            }
+            None => default_source(&appdata()?),
         };
         Self::read_source(&source, warning)
     }
 
     fn read_source(source: &Path, warning: Option<&str>) -> Result<Self, String> {
         let diagnostic = |message: &str| match warning {
-            Some(warning) => format!("{warning}；{message}（{}）", source.display()),
+            Some(warning) => format!("{warning}，已尝试默认目录；{message}（{}）", source.display()),
             None => format!("{message}（{}）", source.display()),
         };
         let bytes = fs::read(source)
             .map_err(|error| diagnostic(&format!("读取 WPF 配置失败：{error}")))?;
-        let config = decode(&bytes)
-            .map_err(|error| diagnostic(&format!("WPF 配置 JSON 无效：{error}")))?;
         let directory = source.parent().unwrap_or_else(|| Path::new(""));
+        let mut data = Self::from_bytes(&bytes, directory)
+            .map_err(|error| diagnostic(&format!("WPF 配置 JSON 无效：{error}")))?;
+        data.notice = match warning {
+            Some(warning) => format!("WPF 配置 · 只读 · {warning}，已尝试默认目录"),
+            None => "WPF 配置 · 只读".into(),
+        };
+        Ok(data)
+    }
+
+    pub fn from_bytes(bytes: &[u8], source_dir: &Path) -> Result<Self, String> {
+        let document = json_value(bytes).map_err(|error| format!("工作区 JSON 无效：{error}"))?;
+        let source_dir = if source_dir.is_absolute() {
+            source_dir.to_owned()
+        } else {
+            env::current_dir().map_err(|error| format!("无法确定配置目录：{error}"))?.join(source_dir)
+        };
+        Self::project(document, source_dir)
+    }
+
+    fn project(document: Value, source_dir: PathBuf) -> Result<Self, String> {
+        let config = decode(document.clone())?;
         let mut groups = Vec::with_capacity(config.groups.len());
         let mut items = Vec::new();
-        for (index, mut group) in config.groups.into_iter().enumerate() {
+        for (index, group) in config.groups.into_iter().enumerate() {
             groups.push(
                 group
                     .name
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| "未命名分组".into()),
             );
-            if group.sort_mode.as_deref() == Some("frequency") {
-                group.items.sort_by_key(|item| Reverse(item.use_count));
+            let start = items.len();
+            items.extend(group.items.into_iter().enumerate().map(|(position, item)| {
+                Item::new(item, index, position, &source_dir)
+            }));
+            if group.sort_mode.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("frequency")) {
+                items[start..].sort_by_key(|item| Reverse(item.use_count));
             }
-            items.extend(
-                group.items.into_iter().map(|item| Item::new(item, index, directory)),
-            );
         }
-        let notice = match warning {
-            Some(warning) => format!("WPF 配置 · 只读 · {warning}"),
-            None => "WPF 配置 · 只读".into(),
-        };
         Ok(Self {
             groups,
             items,
-            notice,
+            notice: "Rust 工作区".into(),
+            document: Some(document),
+            source_dir,
         })
     }
 
@@ -406,13 +470,15 @@ impl Workspace {
                 aliases: Some(aliases.into()),
                 ..WpfItem::default()
             };
-            Item::new(item, group, Path::new(""))
+            Item::new(item, group, i, Path::new(""))
         }).collect();
         Self {
             groups: ["日常应用", "系统工具", "文件与目录", "辅助功能", "创作", "开发与办公"]
                 .into_iter().map(str::to_owned).collect(),
             items,
             notice: "演示工作区 · 示例不写入配置".into(),
+            document: None,
+            source_dir: PathBuf::new(),
         }
     }
 
@@ -513,6 +579,153 @@ mod tests {
         }
     }
 
+    fn exported(data: &Workspace) -> Value {
+        json_value(&data.to_bytes().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn seeds_only_from_a_readable_source_or_a_missing_file() {
+        let fixture = Fixture::new();
+        let empty = Workspace::seed_from(&fixture.0).unwrap();
+        assert!(empty.groups.is_empty());
+        assert!(!fixture.0.join("FlickD").exists());
+        fixture.write("FlickD/config.json", br#"{"groups":[]}"#);
+        fixture.write("FlickD/config-location.json", b"broken locator");
+        assert!(Workspace::seed_from(&fixture.0).is_err());
+        let source = fixture.write("custom/config.json", b"broken config");
+        let locator = serde_json::to_vec(&serde_json::json!({
+            "ConfigDirectory": source.parent().unwrap()
+        })).unwrap();
+        fixture.write("FlickD/config-location.json", &locator);
+        assert!(Workspace::seed_from(&fixture.0).is_err());
+        let bytes = br#"{"Groups":[{"Name":"empty","Items":[]}],"Extra":1}"#;
+        fixture.write("custom/config.json", bytes);
+        let data = Workspace::seed_from(&fixture.0).unwrap();
+        assert_eq!(data.groups, ["empty"]);
+        assert_eq!(exported(&data), json_value(bytes).unwrap());
+        data.edited(Edit::AddGroup("new".into())).unwrap().0.to_bytes().unwrap();
+        assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn edits_display_indices_without_reordering_or_losing_wpf_data() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let bytes = br#"{
+            "Settings":{"Case":1,"case":2}, "Vendor":[1,{"X":true}],
+            "gRouPS":[
+                {"Name":"A","sortMode":"frequency","Collapsed":true,"ITEMS":[
+                    {"Name":"first","Path":"C:/one.exe","UseCount":3},
+                    {"Name":"last.lnk","Path":"C:/two.lnk","UseCount":90,"Aliases":"old",
+                     "ICON":"icons/test.png","id":"keep","isEnabled":false,"HotKey":"F9",
+                     "Other":{"Foo":1,"foo":2}}]},
+                {"Name":"B","Items":[]}
+            ]
+        }"#;
+        let original = Workspace::from_bytes(bytes, &source).unwrap();
+        assert_eq!(original.items[0].name, "last");
+        assert_eq!(original.items[0].aliases, "old");
+        let rename = |group| Edit::Update {
+            id: 0, group, name: "second".into(), path: "C:/two.lnk".into(), aliases: "FindMe".into(),
+        };
+        let (edited, group) = original.edited(rename(0)).unwrap();
+        assert_eq!(group, Some(0));
+        assert_eq!(edited.search(None, "FindMe"), [0]);
+        assert!(!edited.items[0].enabled);
+        let mut expected = json_value(bytes).unwrap();
+        assert_eq!(original.document.as_ref(), Some(&expected));
+        let raw = &mut expected["gRouPS"][0]["ITEMS"][1];
+        raw["Name"] = "second".into();
+        raw["Aliases"] = "FindMe".into();
+        raw["ICON"] = serde_json::json!(source.join("icons/test.png"));
+        assert_eq!(exported(&edited), expected);
+        let restored = Workspace::from_bytes(&edited.to_bytes().unwrap(), &fixture.0.join("other")).unwrap();
+        assert_eq!(restored.items[0].icon, original.items[0].icon);
+        let (moved, group) = restored.edited(rename(1)).unwrap();
+        assert_eq!(group, Some(1));
+        assert_eq!(moved.items[0].name, "first");
+        assert_eq!(exported(&moved)["gRouPS"][1]["Items"][0], expected["gRouPS"][0]["ITEMS"][1]);
+        let (removed, group) = edited.edited(Edit::Remove(0)).unwrap();
+        assert_eq!(group, Some(0));
+        assert_eq!(removed.items.len(), 1);
+        assert_eq!(removed.items[0].name, "first");
+        assert_eq!(original.items[0].aliases, "old");
+    }
+
+    #[test]
+    fn validates_names_indices_and_empty_groups_without_changing_old_snapshots() {
+        let demo = Workspace::demo(1);
+        assert!(demo.to_bytes().is_err());
+        assert!(demo.edited(Edit::Remove(0)).is_err());
+        let empty = Workspace::empty();
+        assert!(empty.edited(Edit::AddGroup("  ".into())).is_err());
+        let (data, selected) = empty.edited(Edit::AddGroup(" Tools ".into())).unwrap();
+        assert_eq!(selected, Some(0));
+        assert!(empty.groups.is_empty());
+        assert_eq!(data.groups, ["Tools"]);
+        assert!(data.edited(Edit::AddGroup("tools".into())).is_err());
+        assert!(data.edited(Edit::Remove(0)).is_err());
+        assert!(data.edited(Edit::RemoveGroup(usize::MAX)).is_err());
+        let (data, _) = data.edited(Edit::AddGroup("more".into())).unwrap();
+        assert!(data.edited(Edit::RenameGroup { group: 1, name: "TOOLS".into() }).is_err());
+        let (data, _) = data.edited(Edit::RenameGroup { group: 1, name: "other".into() }).unwrap();
+        assert_eq!(data.groups, ["Tools", "other"]);
+        let (data, selected) = data.edited(Edit::RemoveGroup(1)).unwrap();
+        assert_eq!(selected, Some(0));
+        assert_eq!(data.edited(Edit::RemoveGroup(0)).unwrap().1, None);
+    }
+
+    #[test]
+    fn rejects_unsafe_new_paths_and_duplicate_moves() {
+        let data = Workspace::from_bytes(br#"{"groups":[
+            {"items":[{"path":"C:/One.exe"}]},
+            {"items":[{"path":"c:\\ONE.EXE"}]}
+        ]}"#, Path::new(".")).unwrap();
+        for path in ["relative.lnk", "C:/bad.ps1", "https://example.test"] {
+            assert!(data.edited(Edit::Add {
+                group: None, name: "test".into(), path: path.into(), aliases: String::new(),
+            }).is_err());
+        }
+        assert!(data.edited(Edit::RemoveGroup(0)).is_err());
+        let update = |group, name: &str| Edit::Update {
+            id: 0, group, name: name.into(), path: "C:/One.exe".into(), aliases: String::new(),
+        };
+        assert!(data.edited(update(1, "duplicate")).is_err());
+        assert!(data.edited(update(0, "  ")).is_err());
+        assert!(data.edited(update(99, "bad index")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn add_and_drop_reuse_common_group_and_keep_shortcuts_and_existing_data() {
+        let fixture = Fixture::new();
+        let shortcut = fixture.write("folder.1/编辑器.lnk", b"fixture only");
+        let file = fixture.write("notes.txt", b"fixture only");
+        let script = fixture.write("unsupported.cmd", b"fixture only");
+        let folder = shortcut.parent().unwrap().to_owned();
+        let (base, _) = Workspace::empty().edited(Edit::AddGroup("已有".into())).unwrap();
+        let add = |path: &Path| Edit::Add {
+            group: None, name: String::new(), path: path.to_str().unwrap().into(), aliases: "editor".into(),
+        };
+        assert!(base.edited(add(&fixture.0.join("missing.exe"))).is_err());
+        let (data, group) = base.edited(add(&shortcut)).unwrap();
+        assert_eq!(group, Some(1));
+        assert_eq!(data.items[0].name, "编辑器");
+        assert_eq!(data.items[0].launch_path(), Some(shortcut.as_path()));
+        assert!(data.edited(add(&shortcut)).is_err());
+        let paths = vec![shortcut.clone(), file.clone(), file, script, folder.clone(), folder.join("")];
+        let (after, group) = data.edited(Edit::DropPaths { group: None, paths: paths.clone() }).unwrap();
+        assert_eq!(group, Some(1));
+        assert_eq!(after.groups, ["已有", "常用"]);
+        assert_eq!(after.items.len(), 3);
+        assert_eq!(after.items[0].aliases, "editor");
+        assert_eq!(after.items[1].name, "notes");
+        assert_eq!(after.items[2].name, "folder.1");
+        assert!(after.edited(Edit::DropPaths { group: None, paths }).is_err());
+        assert_eq!(data.items.len(), 1);
+        assert!(shortcut.exists());
+    }
+
     #[test]
     fn projects_wpf_config_read_only_from_custom_location() {
         let fixture = Fixture::new();
@@ -602,7 +815,7 @@ mod tests {
             path: Some(shortcut.to_str().unwrap().to_owned()),
             ..WpfItem::default()
         };
-        let mut item = Item::new(raw, 0, &fixture.0);
+        let mut item = Item::new(raw, 0, 0, &fixture.0);
         assert_eq!(item.name, "编辑器");
         assert_eq!(item.launch_path(), Some(shortcut.as_path()));
         item.enabled = false;

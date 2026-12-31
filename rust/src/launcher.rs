@@ -1,4 +1,7 @@
-use crate::Options;
+mod changes;
+
+use crate::{Options, editor::Editor, session::{Session, Snapshot}};
+use flickd_preview::store::Store;
 use flickd_preview::{icons::IconPool, motion::Motion, platform::{self, Hotkey}, workspace::Workspace};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
@@ -8,6 +11,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) struct Launcher {
     pub data: Arc<Workspace>,
+    pub editor: Option<Editor>,
+    pub managing: bool,
+    pub saving: bool,
+    pub load_error: Option<String>,
+    pub undo: Option<Snapshot>,
+    store: Option<Store>,
+    edit_revision: usize,
+    icon_ids: Vec<usize>,
+    next_icon_id: usize,
     pub logo: Arc<Image>,
     pub input: Entity<InputState>,
     pub query: String,
@@ -41,12 +53,16 @@ fn system_motion() -> bool {
 }
 
 impl Launcher {
-    pub fn new(data: Arc<Workspace>, options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Session { data, store, error } = session;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、文件夹或别名"));
         input.update(cx, |input, cx| input.focus(window, cx));
         cx.subscribe_in(&input, window, |this: &mut Self, field, event: &InputEvent, win, cx| {
             match event {
-                InputEvent::Change => this.filter(field.read(cx).value().to_string(), cx),
+                InputEvent::Change => {
+                    let query = field.read(cx).value().to_string();
+                    if this.query != query { this.filter(query, cx); }
+                }
                 InputEvent::PressEnter { .. } => {
                     if !this.composing(win, cx) && let Some(pos) = this.selected {
                         this.launch(pos, win, cx);
@@ -84,6 +100,9 @@ impl Launcher {
         let mut counts = vec![0; data.groups.len()];
         for item in &data.items { counts[item.group] += 1; }
         Self {
+            editor: None, managing: false, saving: false, load_error: error, store,
+            undo: None, edit_revision: 0, icon_ids: (0..data.items.len()).collect(),
+            next_icon_id: data.items.len(),
             logo: Arc::new(Image::from_bytes(ImageFormat::Png,
                 include_bytes!("../../native/FlickD.Desktop/Assets/FlickD.png").to_vec())),
             rows: data.search(None, ""), data, input, query: String::new(), group: None, counts,
@@ -131,13 +150,13 @@ impl Launcher {
                 win.dispatch_action(Box::new(gpui_component::input::Escape), cx);
             }).unwrap();
             Timer::after(Duration::from_millis(250)).await;
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, _, _| {
                 let icons = this.cache.values().filter(|(icon,_)| icon.is_some()).count();
                 assert!(this.painted > 0 && icons > 0 && this.query.is_empty());
                 assert_eq!(this.rows, this.data.search(Some(2), ""));
                 eprintln!("smoke ok: grid_passes={} icons={} group_items={}", this.painted, icons, this.rows.len());
-                cx.quit();
             }).unwrap();
+            Self::smoke_edits(this, cx).await;
         }).detach();
     }
 
@@ -146,6 +165,7 @@ impl Launcher {
     }
 
     fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.editor.is_some() { return; }
         // GPUI 0.2's Windows activate_window simulates keyboard input. Request
         // activation directly instead; if Windows declines, don't steal input.
         let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
@@ -170,6 +190,7 @@ impl Launcher {
     }
 
     pub fn select_group(&mut self, group: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() || self.saving { return; }
         self.group = group;
         if !self.query.is_empty() {
             self.input.update(cx, |f, cx| f.set_value("", window, cx));
@@ -195,6 +216,7 @@ impl Launcher {
     }
 
     pub fn navigate(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() || self.saving { return; }
         if self.composing(window,cx) { return; }
         cx.stop_propagation();
         if self.rows.is_empty() { return; }
@@ -206,8 +228,13 @@ impl Launcher {
     }
 
     pub fn launch(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || self.smoke { return; }
+        if self.pending || self.saving || self.editor.is_some() { return; }
         let Some(&id) = self.rows.get(pos) else { return; };
+        if self.managing {
+            self.open_editor(crate::editor::Form::EditItem(id), window, cx);
+            return;
+        }
+        if self.smoke { return; }
         let item = &self.data.items[id];
         self.selected = Some(pos);
         if !item.enabled {
@@ -219,6 +246,7 @@ impl Launcher {
         self.message = format!("正在打开 {}…", item.name);
         cx.notify();
         let data = self.data.clone();
+        let revision = self.edit_revision;
         let result = cx.background_executor().spawn(async move {
             let path = data.items[id].launch_path().ok_or("目标不可用，请检查路径或文件类型")?;
             platform::launch(path)
@@ -227,6 +255,7 @@ impl Launcher {
             let result = result.await;
             let _ = this.update_in(cx, |this, win, cx| {
                 this.pending = false;
+                if this.edit_revision != revision || this.editor.is_some() || this.saving || this.managing { return; }
                 match result {
                     Ok(()) => {
                         this.message.clear();
@@ -270,6 +299,7 @@ impl Launcher {
     }
 
     pub fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.editor.is_some() { return; }
         let handle = self.scroll.0.borrow().base_handle.clone();
         if !handle.bounds().contains(&event.position) { return; }
         let delta = f32::from(event.delta.pixel_delta(px(31.)).y);
@@ -288,12 +318,13 @@ impl Launcher {
 
     pub fn icon(&mut self, id: usize) -> Option<Arc<RenderImage>> {
         self.tick += 1;
-        if let Some((image, stamp)) = self.cache.get_mut(&id) {
+        let token = self.icon_ids[id];
+        if let Some((image, stamp)) = self.cache.get_mut(&token) {
             *stamp = self.tick;
             return image.clone();
         }
         let item = &self.data.items[id];
-        if item.enabled { self.pool.request(id, &item.path, item.icon.as_deref(), 96); }
+        if item.enabled { self.pool.request(token, &item.path, item.icon.as_deref(), 96); }
         None
     }
 

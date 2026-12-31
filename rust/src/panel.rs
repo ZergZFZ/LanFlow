@@ -1,5 +1,6 @@
-use crate::launcher::Launcher;
+use crate::{editor::Form, launcher::Launcher};
 use flickd_preview::motion::Motion;
+use flickd_preview::workspace::Edit;
 use gpui::{prelude::*, *};
 use gpui_component::{Theme, ThemeMode, input::{self, Input}, scroll::Scrollbar};
 
@@ -8,13 +9,13 @@ const GUTTER: f32 = 19.;
 const ROW: f32 = 107.;
 
 #[derive(Clone, Copy)]
-struct Palette {
-    base: Rgba, sheet: Rgba, field: Rgba, ink: Rgba, soft: Rgba,
-    accent: Rgba, tint: Rgba, hover: Rgba, line: Rgba,
+pub(crate) struct Palette {
+    pub base: Rgba, pub sheet: Rgba, pub field: Rgba, pub ink: Rgba, pub soft: Rgba,
+    pub accent: Rgba, pub tint: Rgba, pub hover: Rgba, pub line: Rgba,
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    pub(crate) fn new(dark: bool) -> Self {
         let [base, sheet, field, ink, soft, accent, tint, hover, line] = if dark {
             [0x151822, 0x1d212e, 0x262b3b, 0xf4f5fc, 0xabb2c8, 0xafbfff,
              0x303c60, 0x292f41, 0x343a4c]
@@ -34,6 +35,12 @@ fn columns(width: f32) -> usize {
     (((width - RAIL - 2. * GUTTER) / 105.).floor() as usize).clamp(1, 16)
 }
 
+fn action(id: &'static str, title: &'static str, c: Palette) -> Stateful<Div> {
+    div().id(id).h(px(31.)).flex_none().flex().items_center().justify_center()
+        .rounded(px(10.)).px_3().cursor_pointer().text_size(px(12.)).text_color(c.accent)
+        .hover(move |s| s.bg(c.tint)).child(title)
+}
+
 impl Launcher {
     fn rail(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = (0..=self.data.groups.len()).map(|index| {
@@ -42,6 +49,11 @@ impl Launcher {
             let count = group.map_or(self.data.items.len(), |i| self.counts[i]);
             let title = group.map_or_else(|| "全部项目".into(), |i| self.data.groups[i].clone());
             div().id(("group", index)).flex().items_center().gap_2().px_3().h(px(42.)).rounded(px(12.))
+                .when(self.editable() && !self.saving && self.editor.is_none(), |s| s
+                    .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(colors.tint))
+                    .on_drop(cx.listener(move |this, files: &ExternalPaths, win, cx| {
+                        this.add_paths(files.paths(), group, win, cx);
+                    })))
                 .cursor_pointer().text_size(px(13.)).text_color(if active {colors.accent} else {colors.ink})
                 .when(active, |el| el.bg(colors.tint).font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |el| el.hover(move |s| s.bg(colors.hover)))
@@ -57,8 +69,11 @@ impl Launcher {
                 .child(div().font_family("Segoe UI").font_weight(FontWeight::BOLD).text_size(px(21.)).child("FlickD")))
             .child(div().px_3().pb_2().text_size(px(12.)).text_color(colors.soft).child("我的工作区"))
             .child(div().id("rail").flex_1().min_h_0().overflow_y_scroll().children(nav))
-            .child(div().pt_3().px_2().flex().items_center().gap_2().text_color(colors.soft).text_size(px(12.))
-                .child(symbol("\u{e72e}",13.)).child("3.0  ·  只读预览"))
+            .when(self.editable(), |rail| rail.child(action("new-group", "＋  新建分组", colors)
+                .justify_start().on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddGroup,win,cx)))))
+            .child(div().h(px(32.)).px_2().flex_none().flex().items_center().gap_2().text_color(colors.soft).text_size(px(12.))
+                .child(symbol(if self.editable() {"\u{e770}"} else {"\u{e72e}"},13.))
+                .child(if self.editable() {"3.0  ·  独立工作区"} else {"3.0  ·  只读预览"}))
     }
 
     fn header(&self, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -69,7 +84,7 @@ impl Launcher {
             .child(div().flex_1().min_w_0().flex().items_center().gap_2().h(px(46.)).px_4()
                 .bg(colors.field).border_1().border_color(colors.line).rounded(px(16.))
                 .child(symbol("\u{e721}",17.).text_color(colors.accent))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.input).appearance(false).bordered(false)))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.saving || self.editor.is_some()).appearance(false).bordered(false)))
                 .when(!self.query.is_empty(), |el| el.child(tool("clear", "\u{e894}")
                     .on_click(cx.listener(|this,_,win,cx| this.select_group(this.group,win,cx))))))
             .child(div().id("drag").h_full().w(px(22.)).window_control_area(WindowControlArea::Drag))
@@ -80,7 +95,9 @@ impl Launcher {
                 cx.notify();
             })))
             .child(tool("minimize", "\u{e921}").on_click(|_,win,_| win.minimize_window()))
-            .child(tool("quit", "\u{e8bb}").on_click(|_,_,cx| cx.quit()))
+            .child(tool("quit", "\u{e8bb}").on_click(cx.listener(|this,_,_,cx| {
+                if !this.saving && this.editor.is_none() { cx.quit(); }
+            })))
     }
 
     fn tile(&mut self, pos: usize, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -101,10 +118,10 @@ impl Launcher {
             }
         };
         div().w(relative(1./self.cols as f32)).h_full().p_1()
-            .child(div().id(("app",id)).size_full().flex().flex_col().items_center().justify_center()
+            .child(div().id(("app",id)).relative().size_full().flex().flex_col().items_center().justify_center()
                 .rounded(px(18.)).border_1().border_color(if selected {colors.accent} else {colors.sheet})
                 .bg(if selected {colors.tint} else {Rgba { a: hover, ..colors.hover }})
-                .when(item.enabled, |s| s.cursor_pointer())
+                .when(item.enabled || self.managing, |s| s.cursor_pointer())
                 .child(div().h(px(55.)).flex().items_center().justify_center().child(picture))
                 .child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name))
                 .when(!item.enabled || !self.query.trim().is_empty(), |s| s.child(div().text_size(px(11.))
@@ -117,6 +134,18 @@ impl Launcher {
                     } else if this.hovered == Some(id) { this.hovered = None; }
                     cx.notify();
                 }))
+                .when(self.managing, |tile| tile.child(div().id(("remove",id))
+                    .absolute().top(px(1.)).right(px(1.)).size(px(24.)).rounded_full()
+                    .bg(colors.field).border_1().border_color(colors.line).text_color(if self.dark {rgb(0xff9ba9)} else {rgb(0xb72f49)})
+                    .flex().items_center().justify_center().cursor_pointer()
+                    .hover(|s| s.bg(rgb(0xc44057)).text_color(rgb(0xffffff)))
+                    .child(symbol("\u{e738}",11.))
+                    .on_click(cx.listener(move |this,_,win,cx| {
+                        cx.stop_propagation();
+                        if this.managing && this.editor.is_none() && this.rows.get(pos) == Some(&id) {
+                            this.save_edit(Edit::Remove(id),win,cx);
+                        }
+                    }))))
                 .on_click(cx.listener(move |this, _, win, cx| {
                     if this.rows.get(pos) == Some(&id) { this.launch(pos,win,cx); }
                 })))
@@ -124,9 +153,18 @@ impl Launcher {
 
     fn grid(&self, colors: Palette, cx: &mut Context<Self>) -> AnyElement {
         if self.rows.is_empty() {
+            let blank = self.query.is_empty();
             return div().flex_1().flex().flex_col().gap_3().items_center().justify_center()
-                .text_color(colors.soft).child(symbol("\u{e721}",28.))
-                .child(if self.query.is_empty() {"这个分组还是空的"} else {"没有匹配的项目，按 Esc 返回"}).into_any_element();
+                .px_5().text_center().text_color(colors.soft).child(symbol(if blank {"\u{e8b7}"} else {"\u{e721}"},28.))
+                .child(self.load_error.clone().unwrap_or_else(|| {
+                    if !blank { "没有匹配的项目，按 Esc 返回".into() }
+                    else if !self.editable() { "这个工作区没有可显示的项目".into() }
+                    else if self.group.is_none() { "拖入应用、文件或文件夹，自动加入「常用」".into() }
+                    else { "拖入应用、文件或文件夹，添加到当前分组".into() }
+                }))
+                .when(blank && self.editable(), |el| el.child(action("empty-add", "＋ 添加项目", colors).bg(colors.tint)
+                    .on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddItem,win,cx)))))
+                .into_any_element();
         }
         // Capture inside the list only. GPUI's default wheel handler must not
         // apply the same delta a second time during event bubbling.
@@ -166,30 +204,59 @@ impl Render for Launcher {
         let title = if !self.query.trim().is_empty() { "搜索结果" } else {
             self.group.map_or("全部项目", |i| self.data.groups[i].as_str())
         };
-        let status = if !self.message.is_empty() { &self.message } else { &self.data.notice };
-        div().size_full().flex().bg(c.base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
+        let status = if !self.message.is_empty() { self.message.clone() }
+            else if self.managing { "点击项目编辑，点减号移除，原文件不会删除".into() }
+            else if self.has_saved() { "Rust 工作区".into() }
+            else { self.data.notice.clone() };
+        div().relative().size_full().flex().bg(c.base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
             .capture_action(cx.listener(|this, _: &input::MoveUp, win, cx| this.navigate(-1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::MoveDown, win, cx| this.navigate(1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
+                if let Some(editor) = &this.editor {
+                    if editor.composing(win,cx) { return; }
+                    cx.stop_propagation();
+                    this.close_editor(win,cx);
+                    return;
+                }
                 if this.composing(win,cx) { return; }
                 cx.stop_propagation();
-                if !this.query.is_empty() { this.select_group(this.group,win,cx); } else { win.minimize_window(); }
+                if !this.query.is_empty() { this.select_group(this.group,win,cx); }
+                else if this.managing { this.toggle_manage(win,cx); }
+                else { win.minimize_window(); }
             }))
             .child(self.rail(c,cx))
             .child(div().flex_1().min_w_0().h_full().flex().flex_col()
                 .child(self.header(c,cx))
-                .child(div().flex_1().min_h_0().mr_4().px(px(GUTTER-8.)).pb_2().flex().flex_col()
+                .child(div().id("workspace").flex_1().min_h_0().mr_4().px(px(GUTTER-8.)).pb_2().flex().flex_col()
                     .bg(c.sheet).rounded(px(22.)).border_1().border_color(c.line)
-                    .child(div().id("title").flex_none().flex().items_center().h(px(55.)).px_3().gap_3()
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title.to_owned()))
-                        .child(div().text_size(px(12.)).text_color(c.soft).child(format!("{} 项",self.rows.len())))
-                        .child(div().flex_1())
-                        .child(div().text_size(px(12.)).text_color(c.soft).child("↑ ↓  选择     Enter  打开")))
+                    .when(self.editable() && !self.saving && self.editor.is_none() && self.query.is_empty(), |s| s
+                        .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(c.tint).border_color(c.accent))
+                        .on_drop(cx.listener(|this, files: &ExternalPaths, win, cx| {
+                            this.add_paths(files.paths(), this.group, win, cx);
+                        })))
+                    .child(div().flex_none().flex().items_center().h(px(55.)).px_2().gap_1()
+                        .child(div().id("title").h_full().flex_1().min_w_0().flex().items_center().gap_2()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(div().min_w_0().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).truncate().child(title.to_owned()))
+                            .child(div().flex_none().text_size(px(12.)).text_color(c.soft).child(format!("{} 项",self.rows.len()))))
+                        .when(!self.editable(), |s| s.child(div().text_size(px(12.)).text_color(c.soft).child("↑ ↓  选择     Enter  打开")))
+                        .when(self.editable(), |s| s
+                            .when_some(self.group.filter(|_| self.managing && self.query.is_empty()), |s,group| s
+                                .child(action("rename-group","改名",c).on_click(cx.listener(move |this,_,win,cx|
+                                    this.open_editor(Form::RenameGroup(group),win,cx))))
+                                .when(self.counts[group] == 0, |s| s.child(action("remove-group","删除空组",c)
+                                    .on_click(cx.listener(move |this,_,win,cx| this.open_editor(Form::RemoveGroup(group),win,cx))))))
+                            .when(!self.managing && self.query.is_empty(), |s| s.child(action("add-item","＋ 添加",c)
+                                .on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddItem,win,cx)))))
+                            .child(action("manage",if self.managing {"完成"} else {"整理"},c).bg(c.tint)
+                                .on_click(cx.listener(|this,_,win,cx| this.toggle_manage(win,cx))))))
                     .child(self.grid(c,cx)))
                 .child(div().flex().items_center().h(px(43.)).flex_none().pl_2().pr_6().gap_3().text_size(px(12.)).text_color(c.soft)
-                    .child(div().flex_1().truncate().child(status.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(status))
+                    .when(self.undo.is_some(), |s| s.child(action("undo", "撤销上一步", c)
+                        .on_click(cx.listener(|this,_,win,cx| this.undo_last(win,cx)))))
                     .child(if self.hotkey.is_some() {"Ctrl + Alt + F10  唤起"} else {"Esc  收起"})))
+            .when(self.editor.is_some(), |s| s.child(self.editor_overlay(cx)))
     }
 }
 

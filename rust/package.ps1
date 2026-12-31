@@ -26,7 +26,8 @@ try {
         foreach ($file in $files) {
             $to = Join-Path $notices $key
             New-Item -ItemType Directory -Force $to | Out-Null
-            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $to "$($file.Name).txt")
+            $copy = Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $to "$($file.Name).txt") -PassThru
+            if ($copy.LastWriteTime.Year -lt 1980) { $copy.LastWriteTime = [datetime]'1980-01-02' }
         }
         "$key`t$($pkg.license)`thttps://crates.io/crates/$($pkg.name)/$($pkg.version)"
     }
