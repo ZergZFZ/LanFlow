@@ -16,6 +16,7 @@ pub struct Workspace {
     pub groups: Vec<String>,
     pub items: Vec<Item>,
     pub notice: String,
+    frequency_sorted: Vec<bool>,
     // Only the demo lacks a backing document. Never serialize the display projection.
     document: Option<Value>,
     source_dir: PathBuf,
@@ -342,6 +343,7 @@ impl Workspace {
             groups: Vec::new(),
             items: Vec::new(),
             notice: "Rust 工作区".into(),
+            frequency_sorted: Vec::new(),
             document: Some(serde_json::json!({"configVersion": 1, "groups": []})),
             source_dir: PathBuf::new(),
         }
@@ -415,6 +417,7 @@ impl Workspace {
     fn project(document: Value, source_dir: PathBuf) -> Result<Self, String> {
         let config = decode(document.clone())?;
         let mut groups = Vec::with_capacity(config.groups.len());
+        let mut frequency_sorted = Vec::with_capacity(config.groups.len());
         let mut items = Vec::new();
         for (index, group) in config.groups.into_iter().enumerate() {
             groups.push(
@@ -427,13 +430,16 @@ impl Workspace {
             items.extend(group.items.into_iter().enumerate().map(|(position, item)| {
                 Item::new(item, index, position, &source_dir)
             }));
-            if group.sort_mode.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("frequency")) {
+            let by_frequency = group.sort_mode.as_deref().is_some_and(|mode| mode.eq_ignore_ascii_case("frequency"));
+            frequency_sorted.push(by_frequency);
+            if by_frequency {
                 items[start..].sort_by_key(|item| Reverse(item.use_count));
             }
         }
         Ok(Self {
             groups,
             items,
+            frequency_sorted,
             notice: "Rust 工作区".into(),
             document: Some(document),
             source_dir,
@@ -477,6 +483,7 @@ impl Workspace {
                 .into_iter().map(str::to_owned).collect(),
             items,
             notice: "演示工作区 · 示例不写入配置".into(),
+            frequency_sorted: Vec::new(),
             document: None,
             source_dir: PathBuf::new(),
         }

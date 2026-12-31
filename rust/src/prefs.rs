@@ -1,0 +1,85 @@
+use flickd_preview::{platform::Hotkey, store::Store};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+// Login is deliberately not a preference: a copied file must never enable it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Prefs {
+    pub dark: bool,
+    pub glass: bool,
+    pub motion: bool,
+    pub follow_cursor: bool,
+    pub hide_outside: bool,
+    pub close_to_tray: bool,
+    pub hotkey: String,
+    pub density: u8,
+    pub icon_size: u8,
+    pub labels: bool,
+    pub accent: u8,
+    pub opacity: u8,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            dark: true, glass: true, motion: true, follow_cursor: true,
+            hide_outside: true, close_to_tray: true, hotkey: "Ctrl+Alt+F10".into(),
+            density: 1, icon_size: 46, labels: true, accent: 0, opacity: 83,
+        }
+    }
+}
+
+impl Prefs {
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.density > 2 || self.accent > 3 || !(32..=64).contains(&self.icon_size)
+            || !(60..=95).contains(&self.opacity) {
+            return Err("外观或布局值超出范围".into());
+        }
+        self.hotkey = if self.hotkey.trim().is_empty() { String::new() }
+            else { Hotkey::normalize(self.hotkey.trim())? };
+        Ok(())
+    }
+
+    pub fn load(root: PathBuf) -> Result<(Store, Self), String> {
+        let (store, bytes) = Store::preferences_in(root)?;
+        let mut value: Self = match bytes {
+            None => Self::default(),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        };
+        value.validate()?;
+        Ok((store, value))
+    }
+
+    pub fn save(&self, store: &mut Store) -> Result<(), String> {
+        store.save(&serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prefs_round_trip_and_conflict_are_independent_of_the_workspace() {
+        let t = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let root = t.path().join("rust");
+        let (mut store, mut value) = Prefs::load(root.clone()).unwrap();
+        let (mut second, _) = Prefs::load(root.clone()).unwrap();
+        assert!(!root.exists());
+        value.hotkey = "Shift,Shift".into();
+        value.accent = 3;
+        value.validate().unwrap();
+        value.save(&mut store).unwrap();
+        assert!(!root.join("workspace.json").exists());
+        assert!(Prefs::default().save(&mut second).is_err());
+        assert_eq!(Prefs::load(root.clone()).unwrap().1, value);
+        let path = root.join("preferences.json");
+        for invalid in ["{", r#"{"startup":true}"#, r#"{"density":3}"#, r#"{"hotkey":"A"}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Prefs::load(root.clone()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+}

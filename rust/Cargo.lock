@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "flickd-preview"
-version = "3.0.0-alpha.2"
+version = "3.0.0-alpha.6"
 dependencies = [
  "async-channel 2.5.0",
  "embed-resource",

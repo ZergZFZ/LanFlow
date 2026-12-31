@@ -22,6 +22,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct Store {
     root: PathBuf,
+    document: &'static str,
     expected: Option<Vec<u8>>,
 }
 
@@ -32,18 +33,26 @@ impl Store {
     }
 
     pub fn open_in(root: PathBuf) -> Result<(Self, Option<Vec<u8>>), String> {
+        Self::open_document(root, DOCUMENT)
+    }
+
+    pub fn preferences_in(root: PathBuf) -> Result<(Self, Option<Vec<u8>>), String> {
+        Self::open_document(root, "preferences.json")
+    }
+
+    fn open_document(root: PathBuf, document: &'static str) -> Result<(Self, Option<Vec<u8>>), String> {
         if !root.is_absolute() || root.file_name().is_none_or(|name| {
             name.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case("FlickD")
         }) {
             return Err("请使用独立的 Rust 工作区目录".into());
         }
         let expected = match open_directory(&root) {
-            Ok(_directory) => read_document(&root),
+            Ok(_directory) => read_document(&root, document),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }.map_err(|error| format!("读取 Rust 工作区失败：{error}"))?;
         let bytes = expected.clone();
-        Ok((Self { root, expected }, bytes))
+        Ok((Self { root, document, expected }, bytes))
     }
 
     pub fn directory(&self) -> &Path {
@@ -90,10 +99,10 @@ impl Store {
 
             // Check under the same cross-process lock as the rename. Compare
             // exact bytes, including absence; size and timestamps can collide.
-            if read_document(&self.root)? != self.expected {
+            if read_document(&self.root, self.document)? != self.expected {
                 return Err(io::Error::other("工作区已被其他程序修改，请重新加载后再保存"));
             }
-            let target = self.root.join(DOCUMENT);
+            let target = self.root.join(self.document);
             let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
             let from = wide(&temp);
             let to = wide(&target);
@@ -134,9 +143,9 @@ fn check_regular(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn read_document(root: &Path) -> io::Result<Option<Vec<u8>>> {
+fn read_document(root: &Path, document: &str) -> io::Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join(DOCUMENT)) {
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join(document)) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

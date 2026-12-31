@@ -1,9 +1,15 @@
+mod binding;
+mod gesture;
+mod raw;
+
+use binding::Binding;
 use std::{
     mem::zeroed,
     ptr,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc,
     },
     thread::{self, JoinHandle},
 };
@@ -11,12 +17,10 @@ use windows_sys::Win32::{
     Foundation::WAIT_FAILED,
     System::Threading::GetCurrentThreadId,
     UI::{
-        Input::KeyboardAndMouse::{
-            RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F10,
-        },
+        Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey},
         WindowsAndMessaging::{
-            MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW, MSG,
-            MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY, WM_QUIT, WM_USER,
+            MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE,
+            PeekMessageW, PostThreadMessageW, QS_ALLINPUT, WM_HOTKEY, WM_QUIT, WM_USER,
         },
     },
 };
@@ -24,17 +28,65 @@ use windows_sys::Win32::{
 const HOTKEY_ID: i32 = 1;
 const WAKE_FOR_SHUTDOWN: u32 = WM_USER + 1;
 
-/// The global preview hotkey. Dropping it unregisters it on its owner thread.
+/// Each chord owns its thread. Double taps share a process-wide raw input
+/// registration, so a replacement can be created before dropping the old guard.
 pub struct Hotkey {
+    _guard: Guard,
+}
+
+enum Guard {
+    Chord { _worker: Worker },
+    DoubleTap { _subscription: raw::Subscription },
+}
+
+impl Hotkey {
+    pub fn register() -> Result<(Self, async_channel::Receiver<()>), String> {
+        Self::with_binding("Ctrl+Alt+F10")
+    }
+
+    /// Validate without touching the desktop or claiming the shortcut.
+    pub fn normalize(binding: &str) -> Result<String, String> {
+        binding::parse(binding).map(|(_, name)| name)
+    }
+
+    pub fn with_binding(binding: &str) -> Result<(Self, async_channel::Receiver<()>), String> {
+        let (binding, name) = binding::parse(binding)?;
+        let (event_tx, event_rx) = async_channel::bounded(1);
+        let guard = match binding {
+            Binding::Chord { modifiers, key } => {
+                let worker = Worker::start(move || {
+                    let registered = unsafe {
+                        RegisterHotKey(
+                            ptr::null_mut(), HOTKEY_ID, modifiers | MOD_NOREPEAT, key.into(),
+                        )
+                    };
+                    if registered == 0 {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("无法注册 {name}：{error}"));
+                    }
+                    Ok(Registration::Chord(event_tx))
+                })?;
+                Guard::Chord { _worker: worker }
+            }
+            Binding::DoubleTap(key) => Guard::DoubleTap {
+                _subscription: raw::Subscription::new(key, event_tx)?,
+            },
+        };
+        Ok((Self { _guard: guard }, event_rx))
+    }
+}
+
+struct Worker {
     thread_id: u32,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
-impl Hotkey {
-    pub fn register() -> Result<(Self, async_channel::Receiver<()>), String> {
+impl Worker {
+    fn start(
+        register: impl FnOnce() -> Result<Registration, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (event_tx, event_rx) = async_channel::bounded(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
@@ -42,23 +94,16 @@ impl Hotkey {
             .spawn(move || {
                 let mut message: MSG = unsafe { zeroed() };
                 // Force creation of the thread message queue before publishing
-                // its ID; there is no HWND and no dependency on GPUI's loop.
+                // its ID. Neither registration depends on GPUI's message loop.
                 unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
                 let thread_id = unsafe { GetCurrentThreadId() };
-                let registered = unsafe {
-                    RegisterHotKey(
-                        ptr::null_mut(),
-                        HOTKEY_ID,
-                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                        u32::from(VK_F10),
-                    )
+                let registration = match register() {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
                 };
-                if registered == 0 {
-                    let error = std::io::Error::last_os_error();
-                    let _ = ready_tx.send(Err(format!("无法注册 Ctrl+Alt+F10：{error}")));
-                    return;
-                }
-                let _registration = Registration;
                 if ready_tx.send(Ok(thread_id)).is_err() {
                     return;
                 }
@@ -85,12 +130,17 @@ impl Hotkey {
                         if message.message == WM_QUIT {
                             return;
                         }
-                        if message.hwnd.is_null()
-                            && message.message == WM_HOTKEY
-                            && message.wParam == HOTKEY_ID as usize
-                            && matches!(event_tx.try_send(()), Err(async_channel::TrySendError::Closed(_)))
-                        {
-                            return;
+                        match &registration {
+                            Registration::Chord(events) => {
+                                if message.hwnd.is_null()
+                                    && message.message == WM_HOTKEY
+                                    && message.wParam == HOTKEY_ID as usize
+                                    && matches!(events.try_send(()), Err(async_channel::TrySendError::Closed(_)))
+                                {
+                                    return;
+                                }
+                            }
+                            Registration::Raw(window) => window.handle(&message),
                         }
                     }
                 }
@@ -98,14 +148,11 @@ impl Hotkey {
             .map_err(|error| format!("无法启动全局热键线程：{error}"))?;
 
         match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok((
-                Self {
-                    thread_id,
-                    stop,
-                    worker: Some(worker),
-                },
-                event_rx,
-            )),
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread_id,
+                stop,
+                worker: Some(worker),
+            }),
             Ok(Err(error)) => {
                 let _ = worker.join();
                 Err(error)
@@ -118,7 +165,7 @@ impl Hotkey {
     }
 }
 
-impl Drop for Hotkey {
+impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -130,10 +177,15 @@ impl Drop for Hotkey {
     }
 }
 
-struct Registration;
+enum Registration {
+    Chord(async_channel::Sender<()>),
+    Raw(raw::Window),
+}
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        unsafe { UnregisterHotKey(ptr::null_mut(), HOTKEY_ID) };
+        if matches!(self, Self::Chord(_)) {
+            unsafe { UnregisterHotKey(ptr::null_mut(), HOTKEY_ID) };
+        }
     }
 }

@@ -2,13 +2,18 @@
 
 mod editor;
 mod launcher;
+mod organizer;
 mod panel;
+mod prefs;
 mod session;
+mod settings;
 
 use session::Session;
 use gpui::{prelude::*, *};
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 use std::path::PathBuf;
+
+const INITIAL_SIZE: (f32,f32) = (880.,596.);
 
 #[derive(Default)]
 struct Options {
@@ -16,7 +21,9 @@ struct Options {
     config: Option<PathBuf>,
     light: bool,
     smoke: bool,
+    smoke_tray: bool,
     reduced_motion: bool,
+    autostart: bool,
 }
 
 impl Options {
@@ -30,7 +37,9 @@ impl Options {
                 Some("--config") => opt.config = Some(args.next().ok_or("--config 需指定路径")?.into()),
                 Some("--light") => opt.light = true,
                 Some("--smoke") => opt.smoke = true,
+                Some("--smoke-tray") => { opt.smoke_tray = true; opt.smoke = true; opt.autostart = true; }
                 Some("--no-motion") => opt.reduced_motion = true,
+                Some("--autostart") => opt.autostart = true,
                 _ => return Err("参数：--demo 1000 | --config <可信配置路径> | --light | --no-motion | --smoke"),
             }
         }
@@ -45,25 +54,26 @@ impl Options {
 
 fn main() {
     let options = Options::parse().unwrap_or_else(|msg| { eprintln!("{msg}"); std::process::exit(2) });
+    let Some(shell) = launcher::Shell::start(&options) else { return; };
+    let show = !options.autostart || !shell.has_tray();
     let session = Session::open(&options);
     Application::new().run(move |cx| {
         gpui_component::init(cx);
         gpui_component::set_locale("zh-CN");
-        Theme::change(if options.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
-        let bounds = Bounds::centered(None, size(px(880.), px(596.)), cx);
+        let bounds = Bounds::centered(None, size(px(INITIAL_SIZE.0), px(INITIAL_SIZE.1)), cx);
         let opts = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("FlickD · 轻启 3.0 Alpha 2".into()), appears_transparent: true, ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("FlickD · 轻启 3.0 Alpha 6".into()), appears_transparent: true, ..Default::default() }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(440.))),
-            focus: !options.smoke,
+            show, focus: show && !options.smoke,
             ..Default::default()
         };
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.open_window(opts, |window, cx| {
-            let view = cx.new(|cx| launcher::Launcher::new(session, &options, window, cx));
+            let view = cx.new(|cx| launcher::Launcher::new(session, shell, &options, window, cx));
             let guard = view.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                guard.upgrade().is_none_or(|view| !view.read(cx).saving)
+            window.on_window_should_close(cx, move |win, cx| {
+                guard.update(cx, |app, cx| app.should_close(win,cx)).unwrap_or(true)
             });
             cx.new(|cx| Root::new(view, window, cx))
         }).expect("无法创建 FlickD 预览窗口");

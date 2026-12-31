@@ -51,7 +51,7 @@ impl Editor {
 
 impl Launcher {
     pub fn open_editor(&mut self, kind: Form, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.saving || !self.editable() { return; }
+        if self.has_modal() || self.saving || !self.editable() { return; }
         let mut name = String::new();
         let mut path = String::new();
         let mut aliases = String::new();
@@ -209,7 +209,7 @@ impl Launcher {
 
     pub fn editor_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return div().into_any_element(); };
-        let c = Palette::new(self.dark);
+        let c = Palette::themed(self.dark, self.prefs.accent);
         let busy = self.saving || editor.picking || editor.choosing_group;
         let danger = rgb(if self.dark { 0xffa5ad } else { 0xb33247 });
         let removing = matches!(editor.kind, Form::RemoveGroup(_));

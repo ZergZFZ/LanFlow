@@ -1,5 +1,8 @@
 mod changes;
+mod shell;
+pub use shell::Shell;
 
+use crate::{organizer::Selection, prefs::Prefs, settings::Settings};
 use crate::{Options, editor::Editor, session::{Session, Snapshot}};
 use flickd_preview::store::Store;
 use flickd_preview::{icons::IconPool, motion::Motion, platform::{self, Hotkey}, workspace::Workspace};
@@ -10,6 +13,15 @@ use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) struct Launcher {
+    shell: Shell,
+    pub prefs: Prefs,
+    pub settings: Option<Settings>,
+    pub selection: Selection,
+    pub startup: bool,
+    pub glass_active: bool,
+    pub reveal: Motion,
+    pub overlay: Motion,
+    was_modal: bool,
     pub data: Arc<Workspace>,
     pub editor: Option<Editor>,
     pub managing: bool,
@@ -17,6 +29,7 @@ pub(crate) struct Launcher {
     pub load_error: Option<String>,
     pub undo: Option<Snapshot>,
     store: Option<Store>,
+    writing_workspace: bool,
     edit_revision: usize,
     icon_ids: Vec<usize>,
     next_icon_id: usize,
@@ -53,7 +66,7 @@ fn system_motion() -> bool {
 }
 
 impl Launcher {
-    pub fn new(session: Session, options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, mut shell: Shell, options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Session { data, store, error } = session;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、文件夹或别名"));
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -80,27 +93,17 @@ impl Launcher {
             }
         }).detach();
 
-        let mut message = String::new();
-        let mut hotkey = None;
-        if !options.smoke {
-            match Hotkey::register() {
-                Ok((guard, events)) => {
-                    hotkey = Some(guard);
-                    cx.spawn_in(window, async move |this, cx| {
-                        while events.recv().await.is_ok() {
-                            if this.update_in(cx, Self::toggle).is_err() { break; }
-                        }
-                    }).detach();
-                }
-                Err(error) => message = error,
-            }
-        } else {
-            Self::smoke_test(window, cx);
-        }
+        if options.smoke_tray { Self::smoke_tray(window,cx); }
+        else if options.smoke { Self::smoke_test(window, cx); }
+        let prefs = std::mem::take(&mut shell.initial);
+        let message = std::mem::take(&mut shell.warning);
         let mut counts = vec![0; data.groups.len()];
         for item in &data.items { counts[item.group] += 1; }
-        Self {
-            editor: None, managing: false, saving: false, load_error: error, store,
+        let mut app = Self {
+            startup: shell.integrated && platform::desktop::startup_enabled(),
+            shell, prefs, settings: None, selection: Selection::default(), glass_active: false,
+            reveal: Motion::new(0.), overlay: Motion::new(1.), was_modal: false,
+            editor: None, managing: false, saving: false, writing_workspace: false, load_error: error, store,
             undo: None, edit_revision: 0, icon_ids: (0..data.items.len()).collect(),
             next_icon_id: data.items.len(),
             logo: Arc::new(Image::from_bytes(ImageFormat::Png,
@@ -108,10 +111,12 @@ impl Launcher {
             rows: data.search(None, ""), data, input, query: String::new(), group: None, counts,
             cols: 1, selected: None, hovered: None, heat: HashMap::new(),
             scroll: UniformListScrollHandle::new(), smooth: Motion::new(0.), target: None,
-            last: None, dark: !options.light, animate: !options.reduced_motion && system_motion(),
-            message, hotkey, pool, cache: HashMap::new(), tick: 0, pending: false,
+            last: None, dark: false, animate: false,
+            message, hotkey: None, pool, cache: HashMap::new(), tick: 0, pending: false,
             smoke: options.smoke, painted: 0,
-        }
+        };
+        app.connect(window,cx);
+        app
     }
 
     /// Exercise this app's own event model without launching targets, touching
@@ -164,25 +169,8 @@ impl Launcher {
         self.input.update(cx, |f, cx| f.marked_text_range(window, cx).is_some())
     }
 
-    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.editor.is_some() { return; }
-        // GPUI 0.2's Windows activate_window simulates keyboard input. Request
-        // activation directly instead; if Windows declines, don't steal input.
-        let Ok(handle) = HasWindowHandle::window_handle(window) else { return; };
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else { return; };
-        let hwnd = raw.hwnd.get() as _;
-        unsafe {
-            if IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd {
-                window.minimize_window();
-                return;
-            }
-            if IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); }
-            SetForegroundWindow(hwnd);
-            self.message = if GetForegroundWindow() == hwnd { String::new() }
-                else { "请点击搜索框开始输入".to_owned() };
-        }
-        self.focus(window, cx);
-        cx.notify();
+    pub fn has_modal(&self) -> bool {
+        self.editor.is_some() || self.settings.is_some() || self.organizer_modal()
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,7 +178,7 @@ impl Launcher {
     }
 
     pub fn select_group(&mut self, group: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.saving { return; }
+        if self.has_modal() || self.saving { return; }
         self.group = group;
         if !self.query.is_empty() {
             self.input.update(cx, |f, cx| f.set_value("", window, cx));
@@ -200,6 +188,7 @@ impl Launcher {
     }
 
     fn filter(&mut self, query: String, cx: &mut Context<Self>) {
+        self.selection = Selection::default();
         self.rows = self.data.search(self.group, &query);
         self.selected = (!query.trim().is_empty() && !self.rows.is_empty()).then_some(0);
         self.query = query;
@@ -216,7 +205,7 @@ impl Launcher {
     }
 
     pub fn navigate(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || self.saving { return; }
+        if self.has_modal() || self.saving { return; }
         if self.composing(window,cx) { return; }
         cx.stop_propagation();
         if self.rows.is_empty() { return; }
@@ -228,7 +217,7 @@ impl Launcher {
     }
 
     pub fn launch(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || self.saving || self.editor.is_some() { return; }
+        if self.pending || self.saving || self.has_modal() { return; }
         let Some(&id) = self.rows.get(pos) else { return; };
         if self.managing {
             self.open_editor(crate::editor::Form::EditItem(id), window, cx);
@@ -255,13 +244,13 @@ impl Launcher {
             let result = result.await;
             let _ = this.update_in(cx, |this, win, cx| {
                 this.pending = false;
-                if this.edit_revision != revision || this.editor.is_some() || this.saving || this.managing { return; }
+                if this.edit_revision != revision || this.has_modal() || this.saving || this.managing { return; }
                 match result {
                     Ok(()) => {
                         this.message.clear();
                         if this.selected == Some(pos) && this.rows.get(pos) == Some(&id) {
                             this.select_group(this.group, win, cx);
-                            win.minimize_window();
+                            this.collapse(win,cx);
                         }
                     }
                     Err(error) => this.message = error,
@@ -275,6 +264,13 @@ impl Launcher {
         let now = Instant::now();
         let dt = self.last.map_or(1./120., |t| (now-t).as_secs_f32().min(0.05));
         let mut moving = false;
+        let modal = self.has_modal();
+        if modal && !self.was_modal { self.overlay.snap(0.); self.target = None; self.hovered = None; }
+        self.was_modal = modal;
+        for fade in [&mut self.reveal, &mut self.overlay] {
+            if self.animate && fade.value() < 0.995 { moving |= fade.step(1., dt, 35.); }
+            else { fade.snap(1.); }
+        }
         if let Some(target) = self.target {
             let handle = self.scroll.0.borrow().base_handle.clone();
             let goal = target.clamp(-f32::from(handle.max_offset().height), 0.);
@@ -299,7 +295,7 @@ impl Launcher {
     }
 
     pub fn wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
-        if self.editor.is_some() { return; }
+        if self.has_modal() { return; }
         let handle = self.scroll.0.borrow().base_handle.clone();
         if !handle.bounds().contains(&event.position) { return; }
         let delta = f32::from(event.delta.pixel_delta(px(31.)).y);

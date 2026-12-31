@@ -2,6 +2,8 @@
 
 mod hotkey;
 mod icon;
+pub mod desktop;
+pub mod tray;
 
 pub use hotkey::Hotkey;
 pub use icon::{load_icon, Icon};

@@ -81,12 +81,96 @@ impl Launcher {
         }).unwrap();
         assert_eq!(std::fs::read(dir.join("workspace.json")).unwrap(), br#"{"groups":[]}"#);
         eprintln!("edit smoke ok: create group, add file, rename, remove, undo, reopen, reject conflict");
+
+        let batch = temp.path().join("batch");
+        let second = temp.path().join("另一份文档.txt");
+        std::fs::write(&second, b"second").unwrap();
+        view.update_in(cx, |app,win,cx| {
+            assert!(app.smoke && !app.shell.integrated);
+            app.store = Some(Store::open_in(batch.clone()).unwrap().0);
+            app.shell.store = Some(Prefs::load(batch.clone()).unwrap().0);
+            app.select_group(Some(0),win,cx);
+            app.add_paths(std::slice::from_ref(&second),Some(0),win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert_eq!(app.rows.len(), 2);
+            app.save_edit(Edit::Reorder { ids: vec![0], before: None },win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert_eq!(app.data.items[1].name,"工作记录");
+            app.save_edit(Edit::AddGroup("目标".into()),win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            app.save_edit(Edit::BatchMove { ids: vec![0,1], group: 1 },win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert_eq!(app.counts,[0,2]);
+            app.smoke_select_range(win,cx);
+        }).unwrap();
+        Timer::after(Duration::from_millis(180)).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(app.organizer_modal());
+            win.dispatch_action(Box::new(gpui_component::input::Escape),cx);
+        }).unwrap();
+        Timer::after(Duration::from_millis(100)).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(!app.has_modal() && app.managing && app.rows.len() == 2);
+            app.save_edit(Edit::BatchRemove(vec![0,1]),win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(app.data.items.is_empty());
+            app.open_settings(win,cx);
+        }).unwrap();
+        for page in 0..4 {
+            view.update_in(cx, |app,_,cx| {
+                app.settings.as_mut().unwrap().smoke_page(page);
+                cx.notify();
+            }).unwrap();
+            Timer::after(Duration::from_millis(150)).await;
+        }
+        view.update_in(cx, |app,win,cx| {
+            assert!(app.settings.is_some());
+            win.dispatch_action(Box::new(gpui_component::input::Escape),cx);
+        }).unwrap();
+        Timer::after(Duration::from_millis(100)).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(!app.has_modal() && app.managing);
+            app.open_settings(win,cx);
+            app.save_settings_draft(win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(!app.has_modal() && app.prefs.icon_size == 46 && !app.startup);
+            app.open_settings(win,cx);
+            let next = Prefs { density: 0, icon_size: 64, labels: false, accent: 2,
+                glass: false, dark: !app.dark, ..app.prefs.clone() };
+            app.apply_settings(next,false,win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(!app.has_modal() && !app.glass_active && app.hotkey.is_none());
+            assert_eq!(app.prefs, Prefs::load(batch.clone()).unwrap().1);
+            assert_eq!(app.prefs.icon_size,64);
+            app.undo_last(win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,_,_| {
+            assert_eq!(app.counts,[0,2]);
+            assert_eq!(app.prefs.accent,2);
+        }).unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(),b"second");
+        eprintln!("batch smoke ok: reorder, move, remove, settings Esc, layout save, undo, re-read");
         temp.close().unwrap();
         view.update_in(cx, |_,_,cx| cx.quit()).unwrap();
     }
 
     pub fn editable(&self) -> bool {
-        self.store.is_some() || self.saving
+        self.store.is_some() || self.writing_workspace
     }
 
     pub fn has_saved(&self) -> bool {
@@ -94,15 +178,16 @@ impl Launcher {
     }
 
     pub fn toggle_manage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable() || self.saving || self.editor.is_some() { return; }
+        if !self.editable() || self.saving || self.has_modal() { return; }
         self.managing = !self.managing;
+        self.selection = Selection::default();
         self.message.clear();
         self.focus(window, cx);
         cx.notify();
     }
 
     pub fn add_paths(&mut self, paths: &[std::path::PathBuf], group: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() || paths.is_empty() || self.saving { return; }
+        if self.has_modal() || paths.is_empty() || self.saving { return; }
         if !self.editable() {
             self.message = "只读模式不能添加项目".into();
             cx.notify();
@@ -116,7 +201,7 @@ impl Launcher {
     }
 
     pub fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() { return; }
+        if self.has_modal() { return; }
         if let Some(snapshot) = self.undo.clone() {
             self.apply_change(Change::Undo(snapshot), window, cx);
         }
@@ -124,14 +209,16 @@ impl Launcher {
 
     fn apply_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         // Transfer ownership to the worker. A second edit cannot race the first.
+        if self.saving || self.settings.is_some() { return; }
         let Some(mut store) = self.store.take() else { return; };
         let undoing = matches!(change, Change::Undo(_));
         let dropped = match &change { Change::Edit(Edit::DropPaths{paths,..}) => paths.len(), _ => 0 };
-        let removing = matches!(change, Change::Edit(Edit::Remove(_) | Edit::RemoveGroup(_)));
-        let stay_in_view = matches!(change, Change::Edit(Edit::Remove(_)));
+        let removing = matches!(change, Change::Edit(Edit::Remove(_) | Edit::BatchRemove(_) | Edit::RemoveGroup(_)));
+        let stay_in_view = matches!(change, Change::Edit(Edit::Remove(_) | Edit::BatchRemove(_) | Edit::Reorder { .. }));
         let old = (self.data.clone(), self.group);
         let source = self.data.clone();
         self.saving = true;
+        self.writing_workspace = true;
         self.message = "正在保存…".into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
@@ -143,11 +230,13 @@ impl Launcher {
             let _ = this.update_in(cx, |this, win, cx| {
                 this.store = Some(store);
                 this.saving = false;
+                this.writing_workspace = false;
                 match result {
                     Ok((data, group)) => {
                         let added = data.items.len().saturating_sub(old.0.items.len());
                         this.adopt(data, win);
                         this.editor = None;
+                        this.selection = Selection::default();
                         this.undo = (!undoing).then_some(old);
                         if stay_in_view {
                             // Removing from All or search must not jump to the source group.

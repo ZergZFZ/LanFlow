@@ -6,6 +6,7 @@ use std::{process::Command, time::{Duration, Instant}};
 fn smoke_preview() {
     run(&["--smoke"]);
     run(&["--smoke", "--light", "--no-motion"]);
+    run(&["--smoke-tray"]);
 }
 
 fn run(args: &[&str]) {

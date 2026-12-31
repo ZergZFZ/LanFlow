@@ -1,12 +1,11 @@
 use crate::{editor::Form, launcher::Launcher};
 use flickd_preview::motion::Motion;
-use flickd_preview::workspace::Edit;
+use crate::prefs::Prefs;
 use gpui::{prelude::*, *};
-use gpui_component::{Theme, ThemeMode, input::{self, Input}, scroll::Scrollbar};
+use gpui_component::{input::{self, Input}, scroll::Scrollbar};
 
 const RAIL: f32 = 182.;
 const GUTTER: f32 = 19.;
-const ROW: f32 = 107.;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
@@ -15,6 +14,19 @@ pub(crate) struct Palette {
 }
 
 impl Palette {
+    pub(crate) fn themed(dark: bool, accent: u8) -> Self {
+        let mut c = Self::new(dark);
+        let (ink,tint) = match (dark,accent) {
+            (true,1) => (0xd1b7ff,0x48365f), (false,1) => (0x7042bb,0xefe5ff),
+            (true,2) => (0x79e2d1,0x244b4e), (false,2) => (0x00796e,0xd1f4ed),
+            (true,3) => (0xffc088,0x533c30), (false,3) => (0xa04916,0xffe8d4),
+            _ => return c,
+        };
+        c.accent = rgb(ink);
+        c.tint = rgb(tint);
+        c
+    }
+
     pub(crate) fn new(dark: bool) -> Self {
         let [base, sheet, field, ink, soft, accent, tint, hover, line] = if dark {
             [0x151822, 0x1d212e, 0x262b3b, 0xf4f5fc, 0xabb2c8, 0xafbfff,
@@ -31,8 +43,14 @@ fn symbol(glyph: &'static str, size: f32) -> Div {
     div().font_family("Segoe MDL2 Assets").text_size(px(size)).line_height(px(size + 2.)).child(glyph)
 }
 
-fn columns(width: f32) -> usize {
-    (((width - RAIL - 2. * GUTTER) / 105.).floor() as usize).clamp(1, 16)
+fn columns(width: f32, prefs: &Prefs) -> usize {
+    let cell = [86_f32,105.,126.][prefs.density as usize].max(prefs.icon_size as f32 + 24.);
+    (((width - RAIL - 2. * GUTTER) / cell).floor() as usize).clamp(1, 16)
+}
+
+fn row_height(prefs: &Prefs, detail: bool) -> f32 {
+    let captions = if !prefs.labels { 0. } else if detail { 36. } else { 22. };
+    prefs.icon_size as f32 + [24.,39.,54.][prefs.density as usize] + captions
 }
 
 fn action(id: &'static str, title: &'static str, c: Palette) -> Stateful<Div> {
@@ -49,7 +67,7 @@ impl Launcher {
             let count = group.map_or(self.data.items.len(), |i| self.counts[i]);
             let title = group.map_or_else(|| "全部项目".into(), |i| self.data.groups[i].clone());
             div().id(("group", index)).flex().items_center().gap_2().px_3().h(px(42.)).rounded(px(12.))
-                .when(self.editable() && !self.saving && self.editor.is_none(), |s| s
+                .when(self.editable() && !self.saving && !self.has_modal(), |s| s
                     .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(colors.tint))
                     .on_drop(cx.listener(move |this, files: &ExternalPaths, win, cx| {
                         this.add_paths(files.paths(), group, win, cx);
@@ -61,6 +79,7 @@ impl Launcher {
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(div().text_size(px(11.)).text_color(colors.soft).child(count.to_string()))
                 .on_click(cx.listener(move |this, _, win, cx| this.select_group(group, win, cx)))
+                .when_some(group.filter(|_| self.managing), |row,g| self.organize_group(row,g,colors,cx))
         });
         div().w(px(RAIL)).h_full().flex_none().flex().flex_col().px_3().pb_3()
             .child(div().id("brand").h(px(82.)).flex_none().flex().items_center().px_3().gap_3()
@@ -84,19 +103,17 @@ impl Launcher {
             .child(div().flex_1().min_w_0().flex().items_center().gap_2().h(px(46.)).px_4()
                 .bg(colors.field).border_1().border_color(colors.line).rounded(px(16.))
                 .child(symbol("\u{e721}",17.).text_color(colors.accent))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.saving || self.editor.is_some()).appearance(false).bordered(false)))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.saving || self.has_modal()).appearance(false).bordered(false)))
                 .when(!self.query.is_empty(), |el| el.child(tool("clear", "\u{e894}")
                     .on_click(cx.listener(|this,_,win,cx| this.select_group(this.group,win,cx))))))
             .child(div().id("drag").h_full().w(px(22.)).window_control_area(WindowControlArea::Drag))
-            .child(tool("theme", if self.dark {"\u{e706}"} else {"\u{e708}"}).on_click(cx.listener(|this,_,win,cx| {
-                this.dark = !this.dark;
-                Theme::change(if this.dark {ThemeMode::Dark} else {ThemeMode::Light}, Some(win),cx);
-                this.focus(win,cx);
-                cx.notify();
-            })))
+            .child(tool("theme", if self.dark {"\u{e706}"} else {"\u{e708}"})
+                .on_click(cx.listener(|this,_,win,cx| this.switch_theme(win,cx))))
+            .when(self.can_configure(), |s| s.child(tool("settings", "\u{e713}")
+                .on_click(cx.listener(|this,_,win,cx| this.open_settings(win,cx)))))
             .child(tool("minimize", "\u{e921}").on_click(|_,win,_| win.minimize_window()))
-            .child(tool("quit", "\u{e8bb}").on_click(cx.listener(|this,_,_,cx| {
-                if !this.saving && this.editor.is_none() { cx.quit(); }
+            .child(tool("quit", "\u{e8bb}").on_click(cx.listener(|this,_,win,cx| {
+                if !this.has_modal() && this.should_close(win,cx) { cx.quit(); }
             })))
     }
 
@@ -104,9 +121,9 @@ impl Launcher {
         let id = self.rows[pos];
         let icon = self.icon(id);
         let item = &self.data.items[id];
-        let selected = self.selected == Some(pos);
+        let selected = !self.managing && self.selected == Some(pos);
         let hover = self.heat.get(&id).map_or(0., Motion::value);
-        let side = 46. + 3. * hover;
+        let side = self.prefs.icon_size as f32 + 3. * hover;
         let name = item.name.clone();
         let picture = match icon {
             Some(image) => img(image).size(px(side)).object_fit(ObjectFit::Contain).into_any_element(),
@@ -119,12 +136,12 @@ impl Launcher {
         };
         div().w(relative(1./self.cols as f32)).h_full().p_1()
             .child(div().id(("app",id)).relative().size_full().flex().flex_col().items_center().justify_center()
-                .rounded(px(18.)).border_1().border_color(if selected {colors.accent} else {colors.sheet})
+                .rounded(px(18.)).border_1().border_color(if selected {colors.accent} else {rgba(0)})
                 .bg(if selected {colors.tint} else {Rgba { a: hover, ..colors.hover }})
                 .when(item.enabled || self.managing, |s| s.cursor_pointer())
-                .child(div().h(px(55.)).flex().items_center().justify_center().child(picture))
-                .child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name))
-                .when(!item.enabled || !self.query.trim().is_empty(), |s| s.child(div().text_size(px(11.))
+                .child(div().h(px(self.prefs.icon_size as f32 + 7.)).flex_none().flex().items_center().justify_center().child(picture))
+                .when(self.prefs.labels, |s| s.child(div().w_full().px_2().text_center().truncate().text_size(px(13.)).child(name)))
+                .when(self.prefs.labels && (!self.query.trim().is_empty() || (!item.enabled && self.prefs.density != 0)), |s| s.child(div().text_size(px(11.))
                     .w_full().px_1().text_center().truncate().text_color(colors.soft)
                     .child(if item.enabled {self.data.groups[item.group].clone()} else if item.path.is_empty() {"示例".into()} else {"不可用".into()})))
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| {
@@ -134,21 +151,10 @@ impl Launcher {
                     } else if this.hovered == Some(id) { this.hovered = None; }
                     cx.notify();
                 }))
-                .when(self.managing, |tile| tile.child(div().id(("remove",id))
-                    .absolute().top(px(1.)).right(px(1.)).size(px(24.)).rounded_full()
-                    .bg(colors.field).border_1().border_color(colors.line).text_color(if self.dark {rgb(0xff9ba9)} else {rgb(0xb72f49)})
-                    .flex().items_center().justify_center().cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xc44057)).text_color(rgb(0xffffff)))
-                    .child(symbol("\u{e738}",11.))
-                    .on_click(cx.listener(move |this,_,win,cx| {
-                        cx.stop_propagation();
-                        if this.managing && this.editor.is_none() && this.rows.get(pos) == Some(&id) {
-                            this.save_edit(Edit::Remove(id),win,cx);
-                        }
-                    }))))
-                .on_click(cx.listener(move |this, _, win, cx| {
-                    if this.rows.get(pos) == Some(&id) { this.launch(pos,win,cx); }
-                })))
+                .when(self.managing, |tile| self.organize_tile(tile,pos,id,colors,cx))
+                .when(!self.managing, |tile| tile.on_click(cx.listener(move |this, _, win, cx| {
+                    if !this.managing && this.rows.get(pos) == Some(&id) { this.launch(pos,win,cx); }
+                }))))
     }
 
     fn grid(&self, colors: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -181,7 +187,7 @@ impl Launcher {
                 for row in range {
                     let start = row * this.cols;
                     let end = (start + this.cols).min(this.rows.len());
-                    rows.push(div().w_full().flex().h(px(ROW))
+                    rows.push(div().w_full().flex().h(px(row_height(&this.prefs,!this.query.trim().is_empty())))
                         .children((start..end).map(|pos| this.tile(pos,colors,cx))));
                 }
                 rows
@@ -193,25 +199,42 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cols = columns(window.viewport_size().width.into());
+        let cols = columns(window.viewport_size().width.into(), &self.prefs);
         if cols != self.cols {
             self.cols = cols;
             if let Some(pos) = self.selected { self.scroll.scroll_to_item(pos/cols, ScrollStrategy::Top); }
         }
         self.update_motion(window);
         self.pool.begin_frame();
-        let c = Palette::new(self.dark);
+        let c = Palette::themed(self.dark, self.prefs.accent);
+        let alpha = if self.glass_active { self.prefs.opacity as f32 / 100. } else { 1. };
+        let hint = if self.managing { "".into() } else if self.hotkey.is_some() {
+            match self.prefs.hotkey.split_once(',') {
+                Some((key,_)) => format!("双击 {key}  唤起"),
+                None => format!("{}  唤起", self.prefs.hotkey),
+            }
+        } else if self.can_configure() && !self.prefs.hotkey.is_empty() { "热键未注册".into() }
+          else { "Esc  收起".into() };
         let title = if !self.query.trim().is_empty() { "搜索结果" } else {
             self.group.map_or("全部项目", |i| self.data.groups[i].as_str())
         };
-        let status = if !self.message.is_empty() { self.message.clone() }
-            else if self.managing { "点击项目编辑，点减号移除，原文件不会删除".into() }
+        let status = if !self.prefs.labels && self.hovered.is_some() && !self.saving {
+                self.hovered.and_then(|i| self.data.items.get(i)).map(|item| item.name.clone()).unwrap_or_default()
+            }
+            else if !self.message.is_empty() { self.message.clone() }
+            else if self.managing { "单击多选 · Shift 连选 · 双击编辑 · 拖至分组移动".into() }
             else if self.has_saved() { "Rust 工作区".into() }
             else { self.data.notice.clone() };
-        div().relative().size_full().flex().bg(c.base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
+        div().relative().size_full().flex().bg(Rgba { a: alpha, ..c.base }).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
             .capture_action(cx.listener(|this, _: &input::MoveUp, win, cx| this.navigate(-1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::MoveDown, win, cx| this.navigate(1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
+                if this.settings.is_some() { return; }
+                if this.organizer_modal() {
+                    cx.stop_propagation();
+                    if !this.saving { this.dismiss_organizer(cx); this.focus(win,cx); }
+                    return;
+                }
                 if let Some(editor) = &this.editor {
                     if editor.composing(win,cx) { return; }
                     cx.stop_propagation();
@@ -222,14 +245,14 @@ impl Render for Launcher {
                 cx.stop_propagation();
                 if !this.query.is_empty() { this.select_group(this.group,win,cx); }
                 else if this.managing { this.toggle_manage(win,cx); }
-                else { win.minimize_window(); }
+                else if !this.saving { this.collapse(win,cx); }
             }))
             .child(self.rail(c,cx))
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col()
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().opacity(0.67 + 0.33 * self.reveal.value())
                 .child(self.header(c,cx))
                 .child(div().id("workspace").flex_1().min_h_0().mr_4().px(px(GUTTER-8.)).pb_2().flex().flex_col()
-                    .bg(c.sheet).rounded(px(22.)).border_1().border_color(c.line)
-                    .when(self.editable() && !self.saving && self.editor.is_none() && self.query.is_empty(), |s| s
+                    .bg(Rgba { a: alpha, ..c.sheet }).rounded(px(22.)).border_1().border_color(c.line)
+                    .when(self.editable() && !self.saving && !self.has_modal() && self.query.is_empty(), |s| s
                         .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(c.tint).border_color(c.accent))
                         .on_drop(cx.listener(|this, files: &ExternalPaths, win, cx| {
                             this.add_paths(files.paths(), this.group, win, cx);
@@ -250,13 +273,17 @@ impl Render for Launcher {
                                 .on_click(cx.listener(|this,_,win,cx| this.open_editor(Form::AddItem,win,cx)))))
                             .child(action("manage",if self.managing {"完成"} else {"整理"},c).bg(c.tint)
                                 .on_click(cx.listener(|this,_,win,cx| this.toggle_manage(win,cx))))))
-                    .child(self.grid(c,cx)))
+                    .child(self.grid(c,cx))
+                    .when(self.managing, |s| s.child(self.organize_bar(c,cx))))
                 .child(div().flex().items_center().h(px(43.)).flex_none().pl_2().pr_6().gap_3().text_size(px(12.)).text_color(c.soft)
                     .child(div().flex_1().min_w_0().truncate().child(status))
                     .when(self.undo.is_some(), |s| s.child(action("undo", "撤销上一步", c)
                         .on_click(cx.listener(|this,_,win,cx| this.undo_last(win,cx)))))
-                    .child(if self.hotkey.is_some() {"Ctrl + Alt + F10  唤起"} else {"Esc  收起"})))
-            .when(self.editor.is_some(), |s| s.child(self.editor_overlay(cx)))
+                    .child(hint)))
+            .when(self.has_modal(), |s| s.child(div().absolute().top_0().left_0().size_full().opacity(0.5 + 0.5*self.overlay.value())
+                .child(if self.editor.is_some() { self.editor_overlay(cx) }
+                    else if self.settings.is_some() { self.settings_overlay(cx) }
+                    else { self.organize_overlay(c,cx) })))
     }
 }
 
@@ -265,7 +292,21 @@ mod tests {
     #[test]
     fn grid_adapts_without_zero_columns() {
         for (width,count) in [(0.,1),(640.,4),(880.,6),(1070.,8)] {
-            assert_eq!(super::columns(width), count);
+            assert_eq!(super::columns(width, &super::Prefs::default()), count);
+        }
+    }
+
+    #[test]
+    fn layout_reserves_room_for_the_largest_icon_and_search_caption() {
+        for density in 0..=2 {
+            for icon_size in 32..=64 {
+                let mut p = super::Prefs { density, icon_size, ..Default::default() };
+                assert!(super::row_height(&p,true) >= icon_size as f32 + 54.);
+                assert!(420. / super::columns(640.,&p) as f32 >= icon_size as f32 + 20.);
+                let labeled = super::row_height(&p,false);
+                p.labels = false;
+                assert!(super::row_height(&p,false) < labeled);
+            }
         }
     }
 }
