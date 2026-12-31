@@ -46,6 +46,7 @@ pub type Snapshot = (Arc<Workspace>, Option<usize>);
 pub enum Change {
     Edit(Edit),
     Undo(Snapshot),
+    Restore(Arc<Workspace>),
 }
 
 /// Run off the UI thread. No changes reach the active snapshot until save succeeds.
@@ -56,6 +57,7 @@ pub fn commit(store: &mut Store, current: &Workspace, change: Change) -> Result<
             (Arc::new(next), group)
         }
         Change::Undo(snapshot) => snapshot,
+        Change::Restore(data) => (data,None),
     };
     let bytes = next.to_bytes()?;
     store.save(&bytes)?;

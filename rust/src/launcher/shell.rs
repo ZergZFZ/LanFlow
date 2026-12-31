@@ -104,9 +104,17 @@ impl Launcher {
         }
         cx.observe_window_activation(win, |app, win, cx| {
             let hwnd = app.shell.hwnd;
-            if win.is_window_active() || !app.auto_hide() || !desktop::outside_click(hwnd)
-                || app.composing(win,cx) { return; }
+            if win.is_window_active() {
+                if app.message == "请点击搜索框开始输入" { app.message.clear(); cx.notify(); }
+                return;
+            }
             let revision = app.shell.revision;
+            cx.spawn_in(win, async move |this,cx| {
+                if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() == Some(true)
+                    && !desktop::is_active(hwnd) { desktop::release_raise(hwnd); }
+            }).detach();
+            if !app.auto_hide() || !desktop::outside_click(hwnd)
+                || app.composing(win,cx) { return; }
             cx.spawn_in(win, async move |this, cx| {
                 Timer::after(Duration::from_millis(100)).await;
                 let _ = this.update_in(cx, |app, win, cx| {
@@ -134,18 +142,21 @@ impl Launcher {
             this.update_in(cx, |app,win,cx| {
                 assert!(desktop::is_visible(app.shell.hwnd));
                 assert!(app.painted > 0);
-                eprintln!("tray smoke: visible, active={}, viewport={:?}, translucent={}",
+                assert!(desktop::is_raised(app.shell.hwnd),"panel did not enter the topmost band");
+                eprintln!("tray smoke: visible, raised=true, active={}, viewport={:?}, translucent={}",
                     desktop::is_active(app.shell.hwnd), win.viewport_size(), app.glass_active);
                 assert!(!app.should_close(win,cx));
             }).unwrap();
             Timer::after(Duration::from_millis(250)).await;
             this.update_in(cx, |app,win,cx| {
                 assert!(!desktop::is_visible(app.shell.hwnd));
+                assert!(!desktop::is_raised(app.shell.hwnd));
                 app.show(false,win,cx);
             }).unwrap();
             Timer::after(Duration::from_millis(300)).await;
             this.update_in(cx, |app,win,cx| {
                 assert!(desktop::is_visible(app.shell.hwnd));
+                assert!(desktop::is_raised(app.shell.hwnd));
                 app.shell.tray.take();
                 assert!(app.should_close(win,cx));
                 eprintln!("tray smoke ok: hidden start, show, close-to-tray, restore, remove, exit fallback");
@@ -162,7 +173,7 @@ impl Launcher {
                 while events.recv().await.is_ok() {
                     if this.update_in(cx, |app, win, cx| {
                         if app.shell.binding != revision || app.saving { return; }
-                        if desktop::is_active(app.shell.hwnd) {
+                        if desktop::is_active(app.shell.hwnd) || (desktop::is_visible(app.shell.hwnd) && desktop::is_raised(app.shell.hwnd)) {
                             if !app.has_modal() && !app.composing(win,cx) { app.collapse(win,cx); }
                         } else { app.show(false,win,cx); }
                     }).is_err() { break; }
@@ -183,6 +194,7 @@ impl Launcher {
             if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() != Some(true) { return; }
             let active = desktop::show(hwnd, follow);
             let _ = this.update_in(cx, |app,win,cx| {
+                if app.shell.revision != revision { return; }
                 if !app.has_modal() {
                     app.reveal.snap(0.);
                     if settings && app.can_configure() { app.open_settings(win,cx); }
@@ -194,18 +206,30 @@ impl Launcher {
                 }
                 cx.notify();
             });
+            // No activation means there may never be a blur event. Give the
+            // user time to click the panel, then stop floating above other apps.
+            if !active {
+                Timer::after(Duration::from_secs(3)).await;
+                if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() == Some(true)
+                    && !desktop::is_active(hwnd) { desktop::release_raise(hwnd); }
+            }
         }).detach();
     }
 
     pub fn collapse(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         self.shell.revision += 1;
         let revision = self.shell.revision;
-        if !self.shell.has_tray() { win.minimize_window(); return; }
+        if !self.shell.has_tray() { self.minimize(win); return; }
         cx.spawn_in(win, async move |this, cx| {
             if let Ok(Some(hwnd)) = this.update_in(cx, |app,_,_| {
                 (revision == app.shell.revision && app.shell.has_tray()).then_some(app.shell.hwnd)
             }) { desktop::hide(hwnd); }
         }).detach();
+    }
+
+    pub fn minimize(&mut self, win: &mut Window) {
+        desktop::release_raise(self.shell.hwnd);
+        win.minimize_window();
     }
 
     pub fn should_close(&mut self, win: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -220,11 +244,17 @@ impl Launcher {
     fn appearance(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         self.dark = self.prefs.dark;
         self.animate = self.prefs.motion && !self.shell.no_motion && system_motion();
+        self.set_material(self.prefs.glass,self.prefs.blur,win,cx);
+    }
+
+    pub(crate) fn set_material(&mut self, glass: bool, blur: bool, win: &mut Window, cx: &mut Context<Self>) {
         Theme::change(if self.dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(win), cx);
         win.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        let backdrop = desktop::apply_frame(self.shell.hwnd, self.dark, self.prefs.glass);
-        if backdrop == desktop::Backdrop::GpuiBlur {
-            win.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        let backdrop = desktop::apply_frame(self.shell.hwnd, self.dark, glass, blur);
+        match backdrop {
+            desktop::Backdrop::Transparent => win.set_background_appearance(WindowBackgroundAppearance::Transparent),
+            desktop::Backdrop::GpuiBlur => win.set_background_appearance(WindowBackgroundAppearance::Blurred),
+            _ => {}
         }
         if self.smoke { eprintln!("frame backend: {backdrop:?}"); }
         self.glass_active = backdrop != desktop::Backdrop::Solid;
@@ -296,6 +326,7 @@ impl Launcher {
                         app.prefs = next;
                         app.appearance(win,cx);
                         app.settings = None;
+                        app.transfer = Default::default();
                         app.message = if app.prefs.glass && !app.glass_active {
                             "已保存 · 当前系统使用实色背景".into()
                         } else { "设置已保存".into() };

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
 mod editor;
 mod launcher;
 mod organizer;
@@ -7,6 +8,7 @@ mod panel;
 mod prefs;
 mod session;
 mod settings;
+mod transfer;
 
 use session::Session;
 use gpui::{prelude::*, *};
@@ -62,7 +64,7 @@ fn main() {
         gpui_component::set_locale("zh-CN");
         let bounds = Bounds::centered(None, size(px(INITIAL_SIZE.0), px(INITIAL_SIZE.1)), cx);
         let opts = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("FlickD · 轻启 3.0 Alpha 6.1".into()), appears_transparent: true, ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("FlickD · 轻启 3.0 Beta 1".into()), appears_transparent: true, ..Default::default() }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(440.))),
             show, focus: show && !options.smoke,

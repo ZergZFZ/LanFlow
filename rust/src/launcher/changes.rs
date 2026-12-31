@@ -126,7 +126,7 @@ impl Launcher {
             assert!(app.data.items.is_empty());
             app.open_settings(win,cx);
         }).unwrap();
-        for page in 0..4 {
+        for page in 0..5 {
             view.update_in(cx, |app,_,cx| {
                 app.settings.as_mut().unwrap().smoke_page(page);
                 cx.notify();
@@ -165,6 +165,41 @@ impl Launcher {
         }).unwrap();
         assert_eq!(std::fs::read(&second).unwrap(),b"second");
         eprintln!("batch smoke ok: reorder, move, remove, settings Esc, layout save, undo, re-read");
+        for (glass,blur,opacity) in [(true,true,72),(true,false,60),(false,false,60)] {
+            view.update_in(cx, |app,win,cx| {
+                app.apply_settings(Prefs { glass,blur,opacity,..app.prefs.clone() },false,win,cx);
+            }).unwrap();
+            saved(&view,cx).await;
+            Timer::after(Duration::from_millis(120)).await;
+            view.update_in(cx, |app,_,cx| {
+                assert_eq!((app.prefs.glass,app.prefs.blur,app.prefs.opacity),(glass,blur,opacity));
+                let alpha = gpui_component::Theme::global(cx).background.a;
+                if app.glass_active { assert!(glass && alpha == 0.); }
+                else { assert_eq!(alpha,1.); }
+                eprintln!("material smoke: glass={glass} blur={blur} opacity={opacity} root_alpha={alpha}");
+            }).unwrap();
+        }
+        let archive = temp.path().join("备份.json");
+        crate::backup::export(&data,&archive).unwrap();
+        let imported = Arc::new(crate::backup::preview(&archive).unwrap());
+        view.update_in(cx, |app,win,cx| {
+            app.open_settings(win,cx);
+            app.settings.as_mut().unwrap().smoke_page(4);
+            app.restore_workspace(imported,win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        view.update_in(cx, |app,win,cx| {
+            assert!(!app.has_modal() && app.undo.is_some());
+            assert_eq!(app.counts,[1]);
+            assert_eq!(app.prefs.accent,2);
+            app.undo_last(win,cx);
+        }).unwrap();
+        saved(&view,cx).await;
+        let (_,bytes) = Store::open_in(batch.clone()).unwrap();
+        let reloaded = Workspace::from_bytes(&bytes.unwrap(),&batch).unwrap();
+        assert_eq!(reloaded.search(Some(1),""),[0,1]);
+        assert_eq!(crate::backup::preview(&archive).unwrap().items.len(),1);
+        eprintln!("backup smoke ok: export, preview, restore, undo, re-read");
         temp.close().unwrap();
         view.update_in(cx, |_,_,cx| cx.quit()).unwrap();
     }
@@ -200,6 +235,12 @@ impl Launcher {
         self.apply_change(Change::Edit(edit), window, cx);
     }
 
+    pub fn restore_workspace(&mut self, data: Arc<Workspace>, win: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() && self.editable() && !self.saving {
+            self.apply_change(Change::Restore(data),win,cx);
+        }
+    }
+
     pub fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_modal() { return; }
         if let Some(snapshot) = self.undo.clone() {
@@ -209,7 +250,8 @@ impl Launcher {
 
     fn apply_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         // Transfer ownership to the worker. A second edit cannot race the first.
-        if self.saving || self.settings.is_some() { return; }
+        let restoring = matches!(change,Change::Restore(_));
+        if self.saving || self.settings.is_some() != restoring { return; }
         let Some(mut store) = self.store.take() else { return; };
         let undoing = matches!(change, Change::Undo(_));
         let dropped = match &change { Change::Edit(Edit::DropPaths{paths,..}) => paths.len(), _ => 0 };
@@ -236,6 +278,11 @@ impl Launcher {
                         let added = data.items.len().saturating_sub(old.0.items.len());
                         this.adopt(data, win);
                         this.editor = None;
+                        if restoring {
+                            this.settings = None;
+                            this.transfer = Default::default();
+                            this.managing = false;
+                        }
                         this.selection = Selection::default();
                         this.undo = (!undoing).then_some(old);
                         if stay_in_view {
@@ -250,6 +297,7 @@ impl Launcher {
                             this.select_group(group, win, cx);
                         }
                         this.message = if undoing { "已撤销上一步".into() }
+                            else if restoring { "工作区已恢复，可撤销上一步".into() }
                             else if removing { "已移除，原文件未删除".into() }
                             else if dropped > 0 { format!("已添加 {added} 项，跳过 {} 项", dropped.saturating_sub(added)) }
                             else { "已保存到 Rust 工作区".into() };

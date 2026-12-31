@@ -24,7 +24,8 @@ use windows_sys::Win32::{
             GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW,
             GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
             SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-            SetWindowPos, ShowWindow, WS_EX_NOREDIRECTIONBITMAP,
+            SetWindowPos, ShowWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
+            HWND_TOPMOST, HWND_NOTOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_NOOWNERZORDER,
         },
     },
 };
@@ -99,6 +100,26 @@ pub fn size_hidden(hwnd: isize, width: i32, height: i32) {
     }
 }
 
+pub fn is_raised(hwnd: isize) -> bool {
+    owned(hwnd).is_some_and(|window| unsafe {
+        GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+    })
+}
+
+// Raise only the launcher and never attach input queues. Windows may deny
+// foreground activation independently of this window's stacking order.
+fn set_raised(window: HWND, raised: bool) {
+    let after = if raised { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        SetWindowPos(window, after, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+pub fn release_raise(hwnd: isize) {
+    if let Some(window) = owned(hwnd) && is_raised(hwnd) { set_raised(window,false); }
+}
+
 /// False can mean visible but denied foreground activation by Windows.
 pub fn show(hwnd: isize, follow_cursor: bool) -> bool {
     let Some(window) = owned(hwnd) else {
@@ -114,6 +135,7 @@ pub fn show(hwnd: isize, follow_cursor: bool) -> bool {
         if IsWindowVisible(window) == 0 {
             ShowWindow(window, SW_SHOW);
         }
+        set_raised(window,true);
         if GetForegroundWindow() != window {
             SetForegroundWindow(window);
         }
@@ -130,6 +152,7 @@ pub fn show(hwnd: isize, follow_cursor: bool) -> bool {
 pub fn hide(hwnd: isize) {
     if let Some(window) = owned(hwnd) {
         unsafe { ShowWindow(window, SW_HIDE) };
+        release_raise(hwnd);
     }
 }
 
@@ -172,7 +195,7 @@ fn attribute(hwnd: HWND, key: i32, value: i32) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backdrop { Solid, System, GpuiBlur }
+pub enum Backdrop { Solid, Transparent, System, GpuiBlur }
 
 fn transparency_allowed() -> bool {
     use windows_sys::{core::w, Win32::{
@@ -212,7 +235,7 @@ fn supports_legacy_blur() -> bool {
 }
 
 /// Reset any previous GPUI blur before calling; never enable both backends.
-pub fn apply_frame(hwnd: isize, dark: bool, glass: bool) -> Backdrop {
+pub fn apply_frame(hwnd: isize, dark: bool, glass: bool, blur: bool) -> Backdrop {
     let Some(window) = owned(hwnd) else {
         return Backdrop::Solid;
     };
@@ -222,7 +245,7 @@ pub fn apply_frame(hwnd: isize, dark: bool, glass: bool) -> Backdrop {
         let composition = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP != 0;
         let mut margins: MARGINS = zeroed();
         let eligible = glass && composition && transparency_allowed();
-        if eligible && attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) {
+        if eligible && blur && attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) {
             margins.cxLeftWidth = -1;
             if DwmExtendFrameIntoClientArea(window, &margins) >= 0 {
                 return Backdrop::System;
@@ -231,7 +254,10 @@ pub fn apply_frame(hwnd: isize, dark: bool, glass: bool) -> Backdrop {
         }
         attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
         DwmExtendFrameIntoClientArea(window, &margins);
-        if eligible && supports_legacy_blur() { return Backdrop::GpuiBlur; }
+        if eligible {
+            if blur && supports_legacy_blur() { return Backdrop::GpuiBlur; }
+            return Backdrop::Transparent;
+        }
     }
     Backdrop::Solid
 }

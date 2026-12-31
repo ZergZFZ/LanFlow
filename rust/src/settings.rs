@@ -10,13 +10,14 @@ use gpui_component::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { General, Hotkey, Appearance, Layout }
+enum Page { General, Hotkey, Appearance, Layout, Data }
 
-const PAGES: [(Page, &str, &str); 4] = [
+const PAGES: [(Page, &str, &str); 5] = [
     (Page::General, "常规", "\u{e713}"),
     (Page::Hotkey, "快捷键", "\u{e765}"),
     (Page::Appearance, "外观", "\u{e790}"),
     (Page::Layout, "布局", "\u{e80a}"),
+    (Page::Data, "数据", "\u{e896}"),
 ];
 
 pub struct Settings {
@@ -33,6 +34,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn preview_opacity(&self, cx: &App) -> Option<u8> {
+        (self.page == Page::Appearance).then(|| self.opacity.read(cx).value().end() as u8)
+    }
+
     pub(crate) fn smoke_page(&mut self, index: usize) {
         self.page = PAGES[index].0;
     }
@@ -72,7 +77,7 @@ impl Launcher {
         let hotkey = cx.new(|cx| InputState::new(win, cx)
             .default_value(draft.hotkey.clone()).placeholder("留空以禁用全局快捷键"));
         let icon_size = cx.new(|_| SliderState::new().min(32.).max(64.).default_value(draft.icon_size as f32));
-        let opacity = cx.new(|_| SliderState::new().min(60.).max(95.).default_value(draft.opacity as f32));
+        let opacity = cx.new(|_| SliderState::new().min(35.).max(95.).default_value(draft.opacity as f32));
         let slider_changed = |this: &mut Self, _: Entity<SliderState>, _: &SliderEvent, cx: &mut Context<Self>| {
             this.message.clear();
             cx.notify();
@@ -99,7 +104,12 @@ impl Launcher {
     }
 
     pub fn close_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.settings.take().is_none() { return; }
+        if self.saving { return; }
+        let Some(settings) = self.settings.take() else { return; };
+        if settings.page == Page::Appearance {
+            self.set_material(self.prefs.glass,self.prefs.blur,win,cx);
+        }
+        self.transfer = Default::default();
         self.message.clear();
         self.focus(win, cx);
         cx.notify();
@@ -114,6 +124,10 @@ impl Launcher {
         s.hotkey.update(cx, |v, cx| v.set_value(s.draft.hotkey.clone(), win, cx));
         s.icon_size.update(cx, |v, cx| v.set_value(s.draft.icon_size as f32, win, cx));
         s.opacity.update(cx, |v, cx| v.set_value(s.draft.opacity as f32, win, cx));
+        if s.page == Page::Appearance {
+            let (glass,blur) = (s.draft.glass,s.draft.blur);
+            self.set_material(glass,blur,win,cx);
+        }
         self.message.clear();
         cx.notify();
     }
@@ -129,13 +143,15 @@ impl Launcher {
     pub fn settings_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(s) = &self.settings else { return div().into_any_element(); };
         let c = Palette::themed(self.dark, self.prefs.accent);
+        let transfer = (s.page == Page::Data).then(|| self.transfer_page(cx));
         let ui = Ui { s, c, busy: self.saving, cx };
         let body = match s.page {
             Page::General => ui.general().child(div().text_size(px(12.)).text_color(c.soft)
                 .child(format!("数据目录：{}", self.data_directory()))),
             Page::Hotkey => ui.hotkey(),
-            Page::Appearance => ui.appearance(self.glass_active, self.prefs.glass),
+            Page::Appearance => ui.appearance(self.glass_active, s.draft.glass),
             Page::Layout => ui.layout(),
+            Page::Data => div().child(transfer.unwrap()),
         };
         let main = div().min_w_0().flex_1().h_full().flex().flex_col()
             .child(ui.header())
@@ -152,7 +168,8 @@ impl Launcher {
             .child(ui.footer());
 
         div().id("settings-modal").absolute().top_0().left_0().size_full().occlude()
-            .bg(rgba(0x090e2078)).flex().items_center().justify_center().p(px(14.))
+            .when(s.page != Page::Appearance, |el| el.bg(rgba(0x090e2078)))
+            .flex().items_center().justify_center().p(px(14.))
             .track_focus(&s.focus).tab_group().key_context("Input")
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
                 // InputState::escape clears the marked range. Check before it bubbles.
@@ -206,10 +223,18 @@ impl Ui<'_, '_> {
                 .on_click(self.cx.listener(move |this, _, win, cx| {
                     let Some(s) = &mut this.settings else { return; };
                     if this.saving || s.composing(win, cx) { return; }
+                    let was_preview = s.page == Page::Appearance;
+                    if s.page == Page::Data && page != Page::Data { this.transfer = Default::default(); }
                     s.page = page;
                     s.scroll.set_offset(point(px(0.), px(0.)));
                     if page == Page::Hotkey {
                         s.hotkey.update(cx, |input, cx| input.focus(win, cx));
+                    }
+                    if page == Page::Appearance {
+                        let (glass,blur) = (s.draft.glass,s.draft.blur);
+                        this.set_material(glass,blur,win,cx);
+                    } else if was_preview {
+                        this.set_material(this.prefs.glass,this.prefs.blur,win,cx);
                     }
                     cx.notify();
                     // Slider measures its track on first paint, then draws at that width.
@@ -238,6 +263,12 @@ impl Ui<'_, '_> {
 
     fn footer(&self) -> Div {
         let c = self.c;
+        if self.s.page == Page::Data {
+            return div().flex_none().h(px(56.)).flex().items_center().justify_end().px_4()
+                .border_t_1().border_color(c.line)
+                .child(self.button("data-close").w(px(106.)).border_color(c.line).child("关闭设置")
+                    .on_click(self.cx.listener(|this, _, win, cx| this.close_settings(win,cx))));
+        }
         div().flex_none().h(px(62.)).flex().items_center().gap_2().px(px(20.)).border_t_1().border_color(c.line)
             .child(div().flex_1().min_w_0().text_color(c.soft).text_size(px(12.)).child("保存后生效"))
             .child(self.button("settings-cancel").w(px(76.)).border_color(c.line).child("取消")

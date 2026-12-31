@@ -8,7 +8,12 @@ impl Ui<'_, '_> {
         self.button(id).on_click(self.cx.listener(move |this, _, win, cx| {
             let Some(s) = &mut this.settings else { return; };
             if this.saving || s.composing(win, cx) { return; }
+            let material = (s.draft.glass,s.draft.blur);
             edit(s, win, cx);
+            let (glass,blur) = (s.draft.glass,s.draft.blur);
+            if s.page == Page::Appearance && material != (glass,blur) {
+                this.set_material(glass,blur,win,cx);
+            }
             this.message.clear();
             cx.notify();
         }))
@@ -125,15 +130,23 @@ impl Ui<'_, '_> {
                     .flex().items_center().justify_center().when(selected, |el| el.child(glyph("\u{e73e}", 10.))))
                 .child(name)
         });
+        let material = |id: usize, title: &'static str, glass: bool, blur: bool| {
+            self.choice(("material",id), p.glass == glass && (!glass || p.blur == blur), move |s,_,_| {
+                s.draft.glass = glass;
+                s.draft.blur = blur;
+            }).child(title)
+        };
         let glass_hint = if glass_requested && !glass_active {
-            "当前未启用系统玻璃效果，面板使用纯色背景。"
-        } else { "系统不支持时使用纯色背景。" };
+            "系统透明效果不可用，已回退实色。请检查 Windows 透明效果及高对比度设置。"
+        } else { "面板边缘实时预览。透明可看见后方窗口，磨砂会模糊背景；数值越低越透。" };
         div().flex().flex_col().gap_2()
             .child(div().flex().gap_2().child(theme(false, "浅色", "\u{e706}"))
                 .child(theme(true, "深色", "\u{e708}")))
             .child(div().flex().gap_2().children(swatches))
-            .child(self.toggle("玻璃背景", glass_hint, |s| &mut s.draft.glass, p.glass))
-            .child(self.slider("不透明度", &self.s.opacity, "%", 60., 95., p.glass))
+            .child(div().mt_1().flex().gap_2().child(material(0,"实色",false,false))
+                .child(material(1,"透明",true,false)).child(material(2,"磨砂",true,true)))
+            .child(self.note(glass_hint))
+            .child(self.slider("不透明度", &self.s.opacity, "%", 35., 95., p.glass))
             .child(self.toggle("动态效果", "启用平滑滚动和悬停动画，遵循系统动画设置。",
                 |s| &mut s.draft.motion, p.motion))
     }

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub struct Prefs {
     pub dark: bool,
     pub glass: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blur: bool,
     pub motion: bool,
     pub follow_cursor: bool,
     pub hide_outside: bool,
@@ -23,9 +25,9 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            dark: true, glass: true, motion: true, follow_cursor: true,
+            dark: true, glass: true, blur: false, motion: true, follow_cursor: true,
             hide_outside: true, close_to_tray: true, hotkey: "Ctrl+Alt+F10".into(),
-            density: 1, icon_size: 46, labels: true, accent: 0, opacity: 83,
+            density: 1, icon_size: 46, labels: true, accent: 0, opacity: 72,
         }
     }
 }
@@ -33,7 +35,7 @@ impl Default for Prefs {
 impl Prefs {
     pub fn validate(&mut self) -> Result<(), String> {
         if self.density > 2 || self.accent > 3 || !(32..=64).contains(&self.icon_size)
-            || !(60..=95).contains(&self.opacity) {
+            || !(35..=95).contains(&self.opacity) {
             return Err("外观或布局值超出范围".into());
         }
         self.hotkey = if self.hotkey.trim().is_empty() { String::new() }
@@ -67,6 +69,18 @@ impl Prefs {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn alpha_glass_setting_defaults_to_clear_and_keeps_the_saved_tint() {
+        let mut p: Prefs = serde_json::from_str(r#"{"glass":true,"opacity":60,"hotkey":"Shift,Shift"}"#).unwrap();
+        p.validate().unwrap();
+        assert!(p.glass && !p.blur && p.opacity == 60);
+        assert!(!serde_json::to_string(&p).unwrap().contains("blur"));
+        p.blur = true;
+        p.opacity = 35;
+        p.validate().unwrap();
+        assert_eq!(p,serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap());
+    }
 
     #[test]
     fn prefs_round_trip_and_conflict_are_independent_of_the_workspace() {

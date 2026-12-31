@@ -37,6 +37,13 @@ impl Palette {
         }.map(rgb);
         Self { base, sheet, field, ink, soft, accent, tint, hover, line }
     }
+
+    // The Windows GPUI 0.2.2 quad pipeline ADDS source and destination alpha.
+    // Never fill the whole grid a second time: 60% + 60% saturates at 100%.
+    fn surfaces(self, glass: bool, opacity: u8) -> (Rgba, Option<Rgba>) {
+        if glass { (Rgba { a: opacity as f32 / 100., ..self.base }, None) }
+        else { (self.base, Some(self.sheet)) }
+    }
 }
 
 fn symbol(glyph: &'static str, size: f32) -> Div {
@@ -111,7 +118,7 @@ impl Launcher {
                 .on_click(cx.listener(|this,_,win,cx| this.switch_theme(win,cx))))
             .when(self.can_configure(), |s| s.child(tool("settings", "\u{e713}")
                 .on_click(cx.listener(|this,_,win,cx| this.open_settings(win,cx)))))
-            .child(tool("minimize", "\u{e921}").on_click(|_,win,_| win.minimize_window()))
+            .child(tool("minimize", "\u{e921}").on_click(cx.listener(|this,_,win,_| this.minimize(win))))
             .child(tool("quit", "\u{e8bb}").on_click(cx.listener(|this,_,win,cx| {
                 if !this.has_modal() && this.should_close(win,cx) { cx.quit(); }
             })))
@@ -207,7 +214,8 @@ impl Render for Launcher {
         self.update_motion(window);
         self.pool.begin_frame();
         let c = Palette::themed(self.dark, self.prefs.accent);
-        let alpha = if self.glass_active { self.prefs.opacity as f32 / 100. } else { 1. };
+        let opacity = self.settings.as_ref().and_then(|s| s.preview_opacity(cx)).unwrap_or(self.prefs.opacity);
+        let (base, sheet) = c.surfaces(self.glass_active, opacity);
         let hint = if self.managing { "".into() } else if self.hotkey.is_some() {
             match self.prefs.hotkey.split_once(',') {
                 Some((key,_)) => format!("双击 {key}  唤起"),
@@ -225,7 +233,7 @@ impl Render for Launcher {
             else if self.managing { "单击多选 · Shift 连选 · 双击编辑 · 拖至分组移动".into() }
             else if self.has_saved() { "Rust 工作区".into() }
             else { self.data.notice.clone() };
-        div().relative().size_full().flex().bg(Rgba { a: alpha, ..c.base }).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
+        div().relative().size_full().flex().bg(base).text_color(c.ink).font_family("Microsoft YaHei UI").text_size(px(14.))
             .capture_action(cx.listener(|this, _: &input::MoveUp, win, cx| this.navigate(-1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::MoveDown, win, cx| this.navigate(1,win,cx)))
             .capture_action(cx.listener(|this, _: &input::Escape, win, cx| {
@@ -251,7 +259,7 @@ impl Render for Launcher {
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().opacity(0.67 + 0.33 * self.reveal.value())
                 .child(self.header(c,cx))
                 .child(div().id("workspace").flex_1().min_h_0().mr_4().px(px(GUTTER-8.)).pb_2().flex().flex_col()
-                    .bg(Rgba { a: alpha, ..c.sheet }).rounded(px(22.)).border_1().border_color(c.line)
+                    .when_some(sheet, |s, fill| s.bg(fill)).rounded(px(22.)).border_1().border_color(c.line)
                     .when(self.editable() && !self.saving && !self.has_modal() && self.query.is_empty(), |s| s
                         .drag_over::<ExternalPaths>(move |style,_,_,_| style.bg(c.tint).border_color(c.accent))
                         .on_drop(cx.listener(|this, files: &ExternalPaths, win, cx| {
@@ -289,6 +297,20 @@ impl Render for Launcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_grid_uses_only_one_background_alpha_layer() {
+        for dark in [false,true] {
+            let c = super::Palette::new(dark);
+            for percent in 35..=95 {
+                let (base,sheet) = c.surfaces(true,percent);
+                assert!(sheet.is_none());
+                assert_eq!((base.a*100.).round() as u8,percent);
+                let (base,sheet) = c.surfaces(false,percent);
+                assert_eq!((base.a,sheet.unwrap().a),(1.,1.));
+            }
+        }
+    }
+
     #[test]
     fn grid_adapts_without_zero_columns() {
         for (width,count) in [(0.,1),(640.,4),(880.,6),(1070.,8)] {

@@ -16,6 +16,7 @@ pub(crate) struct Launcher {
     shell: Shell,
     pub prefs: Prefs,
     pub settings: Option<Settings>,
+    pub transfer: crate::transfer::Transfer,
     pub selection: Selection,
     pub startup: bool,
     pub glass_active: bool,
@@ -101,7 +102,7 @@ impl Launcher {
         for item in &data.items { counts[item.group] += 1; }
         let mut app = Self {
             startup: shell.integrated && platform::desktop::startup_enabled(),
-            shell, prefs, settings: None, selection: Selection::default(), glass_active: false,
+            shell, prefs, settings: None, transfer: Default::default(), selection: Selection::default(), glass_active: false,
             reveal: Motion::new(0.), overlay: Motion::new(1.), was_modal: false,
             editor: None, managing: false, saving: false, writing_workspace: false, load_error: error, store,
             undo: None, edit_revision: 0, icon_ids: (0..data.items.len()).collect(),
