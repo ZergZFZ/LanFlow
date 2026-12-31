@@ -1,5 +1,8 @@
-FlickD: adapted portions of WinShun's capture geometry, toolbar placement
-and pinned image interactions for Rust / Win32. The original is available at
+FlickD: adapted or referenced WinShun's selection geometry, window picking,
+magnifier, toolbar layout, capture shortcuts and pinned image interactions
+for Rust / Win32. Annotation work references AnnotationCanvas.cpp,
+AnnotationRender.cpp and adapts stroke smoothing from LiveStroke.cpp.
+The original is available at
 https://github.com/LingCore/WinShun/tree/52f9611ef1eba3f502a8642884af3e0b978981a3/src/capture
 and src/capture-plugin in the same revision. No WinShun binaries, Qt runtime,
 OCR engine, language packs or models are redistributed.

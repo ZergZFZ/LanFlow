@@ -1,4 +1,5 @@
 use super::*;
+use crate::prefs::DEFAULT_CAPTURE_HOTKEY;
 use gpui_component::{input::Input, slider::Slider};
 
 impl Ui<'_, '_> {
@@ -91,31 +92,50 @@ impl Ui<'_, '_> {
             .child(self.note("恢复默认不会更改已有的开机启动设置。"))
     }
 
-    pub(super) fn hotkey(&self) -> Div {
+    fn shortcut_card(&self, target: Shortcut, title: &'static str, hint: &'static str,
+        presets: &[(&'static str, &'static str)]) -> Div {
         let c = self.c;
-        let current = self.s.hotkey.read(self.cx).value();
-        let preset = |name: &'static str, value: &'static str| {
-            self.choice(name, current.trim().eq_ignore_ascii_case(value), move |s, win, cx| {
-                s.hotkey.update(cx, |input, cx| input.set_value(value, win, cx));
-            }).text_size(px(12.)).child(name)
-        };
+        let field = target.input(self.s);
+        let current = field.read(self.cx).value();
+        let recording = self.s.recording == Some(target);
+        let choices = presets.iter().map(|&(name, value)| {
+            self.choice((name, target as usize), current.trim().eq_ignore_ascii_case(value), move |s, win, cx| {
+                s.recording = None;
+                target.input(s).update(cx, |input, cx| input.set_value(value, win, cx));
+            }).flex_basis(px(104.)).h(px(30.)).text_size(px(12.)).child(name)
+        });
+        let record = self.change(("shortcut-record", target as usize), move |s, win, _| {
+            s.recording = if s.recording == Some(target) { None } else { Some(target) };
+            s.record_focus[target as usize].focus(win);
+        }).track_focus(&self.s.record_focus[target as usize])
+            .when(recording, |el| el.capture_key_down(self.cx.listener(Launcher::record_key_down)).bg(c.tint))
+            .border_color(if recording { c.accent } else { c.line }).text_color(c.accent).gap_2()
+            .child(glyph("\u{e765}", 14.)).child(if recording { "请按组合键 · Esc 取消" } else { "录制组合键" });
+
+        div().flex().flex_col().flex_grow().flex_basis(px(248.)).min_w_0().gap_2()
+            .border_1().border_color(c.line).rounded(px(12.)).p(px(12.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(self.note(hint))
+            .child(Input::new(field).disabled(self.busy).rounded(px(9.)).bg(c.field))
+            .child(record)
+            .child(div().flex().flex_wrap().gap(px(6.)).children(choices))
+            .when(target == Shortcut::Capture, |el| el.child(
+                self.toggle("启用截图快捷键", "关闭后保留上方组合键。",
+                    |s| &mut s.draft.capture_key, self.s.draft.capture_key)))
+    }
+
+    pub(super) fn hotkey(&self) -> Div {
         div().flex().flex_col().gap_2()
-            .child(div().font_weight(FontWeight::MEDIUM).child("全局唤起与隐藏"))
-            .child(Input::new(&self.s.hotkey).disabled(self.busy).rounded(px(10.)).bg(c.field))
-            .child(self.note("输入组合键名称，或选择下方预设。留空可禁用快捷键。"))
-            .child(div().mt_2().flex().gap_2()
-                .child(preset("Ctrl + Alt + F10", "Ctrl+Alt+F10"))
-                .child(preset("Alt + Space", "Alt+Space"))
-                .child(preset("禁用", "")))
-            .child(div().flex().gap_2()
-                .child(preset("双击 Shift", "Shift,Shift"))
-                .child(preset("双击 Ctrl", "Ctrl,Ctrl"))
-                .child(preset("双击 Alt", "Alt,Alt")))
-            .child(self.toggle("Ctrl + Alt + S  区域截图", "框选后可复制、保存 PNG、贴图或本地识字。",
-                |s| &mut s.draft.capture_key, self.s.draft.capture_key))
-            .child(div().mt_2().rounded(px(10.)).bg(c.base).px_3().py_2()
-                .child(self.note("组合键：Ctrl、Alt、Shift 或 Win，加上字母、数字、F1–F24 或 Space。"))
-                .child(self.note("双击修饰键：用逗号分隔，例如 Shift,Shift。")))
+            .child(div().flex().flex_wrap().gap(px(12.))
+                .child(self.shortcut_card(Shortcut::Panel, "唤起与隐藏面板", "留空停用，也可选择双击修饰键。", &[
+                    ("Ctrl+Alt+F10", "Ctrl+Alt+F10"), ("Alt+Space", "Alt+Space"),
+                    ("双击 Shift", "Shift,Shift"), ("双击 Ctrl", "Ctrl,Ctrl"), ("双击 Alt", "Alt,Alt"), ("禁用", ""),
+                ]))
+                .child(self.shortcut_card(Shortcut::Capture, "区域截图", "框选后可复制、保存、贴图或识字。", &[
+                    (DEFAULT_CAPTURE_HOTKEY, DEFAULT_CAPTURE_HOTKEY), ("Ctrl+Shift+S", "Ctrl+Shift+S"),
+                    ("Alt+Shift+A", "Alt+Shift+A"), ("Ctrl+Alt+F9", "Ctrl+Alt+F9"),
+                ])))
+            .child(self.note("手动输入、录制或选择预设。组合键：Ctrl、Alt、Shift 或 Win + 字母、数字、F1–F24 或 Space。"))
     }
 
     pub(super) fn appearance(&self, glass_active: bool, glass_requested: bool) -> Div {

@@ -9,7 +9,7 @@ use windows_sys::{
     core::w,
 };
 
-use super::{Action, Overlay, Rect, Shot, buttons};
+use super::{Action, Overlay, Rect, Shot, Marks, Point, Tool, lens, selection};
 
 struct Surface {
     dc: HDC,
@@ -55,6 +55,9 @@ pub(super) struct Frame {
     pub desktop: Rect,
     original: Surface,
     shaded: Surface,
+    back: Surface,
+    font: HFONT,
+    font_dpi: i32,
     bits: *const u8,
     len: usize,
 }
@@ -110,10 +113,29 @@ impl Frame {
                 return Err("生成截图遮罩失败".into());
             }
         }
-        Ok(Self { desktop, original, shaded, bits: bits.cast(), len })
+        let back = Surface::new(screen, unsafe { CreateCompatibleBitmap(screen, w, h) })?;
+        Ok(Self { desktop, original, shaded, back, bits: bits.cast(), len,
+            font: ptr::null_mut(), font_dpi: 0 })
     }
 
-    pub fn crop(&self, rect: Rect, action: Action) -> Result<Shot, String> {
+    pub fn color_at(&self, at:Point) -> u32 {
+        let (x,y) = Rect::new(0,0,self.desktop.w,self.desktop.h).clamp_point(at);
+        let i = (y as usize * self.desktop.w as usize + x as usize)*4;
+        let pixels = unsafe { slice::from_raw_parts(self.bits,self.len) };
+        u32::from_le_bytes([pixels[i+2],pixels[i+1],pixels[i],0])
+    }
+
+    pub fn crop(self, rect: Rect, action: Action, marks: &Marks) -> Result<Shot, String> {
+        // The overlay is gone. Bake the final vectors into the pristine DIB once,
+        // not into the shaded UI surface. No toolbar, guides or handles can leak.
+        if marks.can_undo() {
+            let dc = self.original.dc;
+            let saved = unsafe { SaveDC(dc) };
+            if saved==0 { return Err("无法准备截图标注".into()); }
+            unsafe { IntersectClipRect(dc,rect.x,rect.y,rect.right(),rect.bottom()); }
+            marks.paint(dc,rect);
+            unsafe { RestoreDC(dc,saved); }
+        }
         // GDI has finished writing; self.original keeps this exact 32-bpp
         // allocation alive until the output rows have been copied.
         if unsafe { GdiFlush() } == 0 {
@@ -121,6 +143,12 @@ impl Frame {
         }
         let data = unsafe { slice::from_raw_parts(self.bits, self.len) };
         crop_bgrx(data, self.desktop, rect, action)
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if !self.font.is_null() { unsafe { DeleteObject(self.font); } }
     }
 }
 
@@ -144,7 +172,7 @@ fn crop_bgrx(data: &[u8], desktop: Rect, r: Rect, action: Action) -> Result<Shot
 }
 
 impl Rect {
-    fn native(self) -> RECT {
+    pub(super) fn native(self) -> RECT {
         RECT { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
     }
 }
@@ -166,10 +194,40 @@ fn label(dc: HDC, rect: Rect, text: &str, color: u32) {
 }
 
 impl Overlay {
-    pub(super) fn paint(&self, dc: HDC, dirty: RECT) -> bool {
-        if dc.is_null() {
-            return false;
+    pub(super) fn paint(&mut self, target: HDC, dirty: RECT) -> bool {
+        if target.is_null() { return false; }
+        let dc = self.frame.back.dc;
+        let desktop = Rect::new(0,0,self.frame.desktop.w,self.frame.desktop.h);
+        if self.frame.font_dpi != self.monitor.dpi {
+            unsafe {
+                if !self.frame.font.is_null() { DeleteObject(self.frame.font); }
+                self.frame.font = CreateFontW(-self.monitor.px(14),0,0,0,500,0,0,0,DEFAULT_CHARSET as u32,
+                    0,0,0,0,w!("Microsoft YaHei UI"));
+            }
+            self.frame.font_dpi = self.monitor.dpi;
         }
+        let mut damage = std::mem::take(&mut self.damage);
+        for r in damage.0.drain(..) {
+            let Some(r) = self.marks.expand_dirty(r).intersect(desktop) else { continue };
+            let saved = unsafe { SaveDC(dc) };
+            if saved == 0 { return false; }
+            unsafe {
+                IntersectClipRect(dc,r.x,r.y,r.right(),r.bottom());
+                if !self.frame.font.is_null() { SelectObject(dc,self.frame.font); }
+                SetBkMode(dc,TRANSPARENT as i32);
+            }
+            let ok=self.paint_region(dc,r);
+            unsafe { RestoreDC(dc,saved); }
+            if !ok { return false; }
+        }
+        self.damage = damage;
+        let (x,y) = (dirty.left,dirty.top);
+        let (w,h) = (dirty.right-x,dirty.bottom-y);
+        w<=0 || h<=0 || unsafe { BitBlt(target,x,y,w,h,dc,x,y,SRCCOPY)!=0 }
+    }
+
+    fn paint_region(&self, dc:HDC, area:Rect) -> bool {
+        let dirty = area.native();
         let blit = |source: HDC, left: i32, top: i32, right: i32, bottom: i32| {
             let (x, y) = (left.max(dirty.left), top.max(dirty.top));
             let (w, h) = (right.min(dirty.right) - x, bottom.min(dirty.bottom) - y);
@@ -177,7 +235,7 @@ impl Overlay {
         };
         let shade = self.frame.shaded.dc;
         let Rect { w, h, .. } = self.frame.desktop;
-        let ok = if let Some(s) = self.selection.rect {
+        let ok = if let Some(s) = self.region() {
             // Disjoint strips keep the preview clear throughout the drag.
             blit(shade, 0, 0, w, s.y)
                 && blit(shade, 0, s.bottom(), w, h)
@@ -190,15 +248,15 @@ impl Overlay {
         if !ok {
             return false;
         }
-        let font = unsafe {
-            CreateFontW(-self.monitor.px(14), 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET as u32,
-                0, 0, 0, 0, w!("Microsoft YaHei UI"))
-        };
-        let previous = unsafe { SelectObject(dc, font) };
-        unsafe { SetBkMode(dc, TRANSPARENT as i32) };
-        if let Some(s) = self.selection.rect {
-            let bar = self.toolbar();
-            let badge = self.monitor.badge(s, bar);
+        if let Some(s) = self.region() {
+            if self.selection.rect.is_some() && let Some(r) = area.intersect(s) {
+                let saved = unsafe { SaveDC(dc) };
+                if saved==0 { return false; }
+                unsafe { IntersectClipRect(dc,r.x,r.y,r.right(),r.bottom()); }
+                self.marks.paint(dc,r);
+                unsafe { RestoreDC(dc,saved); }
+            }
+            let badge = self.monitor.badge(s, self.bar.as_ref().map(|b|b.bounds()));
             for (offset, color) in [(2, PANEL), (1, ACCENT), (0, ACCENT)] {
                 let frame = RECT {
                     left: s.x - offset, top: s.y - offset,
@@ -209,33 +267,32 @@ impl Overlay {
                     FrameRect(dc, &frame, GetStockObject(DC_BRUSH));
                 }
             }
-            label(dc, badge, &format!("{} × {} px", s.w, s.h), PANEL);
-            if let Some(bar) = bar {
-                for (r, action, name) in buttons(bar) {
-                    let color = if self.hover == Some(action) {
-                        0xb56926
-                    } else if action == Action::Copy {
-                        0x89541a
-                    } else {
-                        PANEL
-                    };
-                    label(dc, r, name, color);
+            if self.tool == Tool::Select && self.selection.ready().is_some() {
+                let n = self.monitor.px(4);
+                unsafe {
+                    SelectObject(dc,GetStockObject(DC_PEN));
+                    SelectObject(dc,GetStockObject(DC_BRUSH));
+                    SetDCPenColor(dc,ACCENT);
+                    SetDCBrushColor(dc,WHITE);
+                    for (x,y) in selection::handles(s) { Ellipse(dc,x-n,y-n,x+n+1,y+n+1); }
                 }
             }
+            if area.overlaps(badge) { label(dc, badge, &format!("{} × {} px", s.w, s.h), PANEL); }
         } else {
-            label(dc, self.monitor.hint(), "拖动选择区域  ·  右键或 Esc 取消", PANEL);
+            label(dc, self.monitor.hint(), "拖动框选 · 单击选窗口 · Esc 退出", PANEL);
         }
-        unsafe {
-            if !previous.is_null() {
-                SelectObject(dc, previous);
-            }
-            if !font.is_null() {
-                DeleteObject(font);
-            }
+        if self.loupe_visible() && lens::bounds(self.monitor,self.at).overlaps(area) {
+            lens::paint(dc,self.frame.original.dc,self.frame.desktop,self.monitor,self.at,self.frame.color_at(self.at));
+        }
+        if let Some(bar) = &self.bar && bar.bounds().overlaps(area) {
+            bar.paint(dc,self.tool,self.style,self.hover,self.marks.can_undo(),self.marks.can_redo());
         }
         true
     }
 }
+
+#[cfg(test)]
+mod synthetic;
 
 #[cfg(test)]
 mod tests {

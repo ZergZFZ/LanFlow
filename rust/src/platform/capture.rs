@@ -8,11 +8,11 @@ use std::{io, path::Path, ptr};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND},
     System::{DataExchange::{OpenClipboard, EmptyClipboard, SetClipboardData, CloseClipboard},
-        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE}, Ole::CF_DIB},
+        Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE}, Ole::{CF_DIB,CF_UNICODETEXT}},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action { Copy, Save, Pin, Ocr }
+pub enum Action { Copy, Save, Pin, Ocr, CopyText }
 
 pub struct Shot {
     pub image: RgbaImage,
@@ -40,20 +40,28 @@ fn dib(image: &RgbaImage) -> Result<Vec<u8>,String> {
 }
 
 pub fn copy_image(image: &RgbaImage, owner: isize) -> Result<(),String> {
-    let data = dib(image)?;
-    if owner == 0 { return Err("复制图片需要有效的窗口".into()); }
+    copy_data(&dib(image)?,CF_DIB as u32,owner)
+}
+
+pub fn copy_text(text: &str, owner: isize) -> Result<(),String> {
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    copy_data(&bytes,CF_UNICODETEXT as u32,owner)
+}
+
+fn copy_data(data: &[u8], format: u32, owner: isize) -> Result<(),String> {
+    if owner == 0 { return Err("复制需要有效的窗口".into()); }
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE,data.len());
-        if memory.is_null() { return Err("没有足够的内存复制图片".into()); }
+        if memory.is_null() { return Err("没有足够的内存进行复制".into()); }
         let bytes = GlobalLock(memory);
-        if bytes.is_null() { GlobalFree(memory); return Err("无法准备剪贴板图片".into()); }
+        if bytes.is_null() { GlobalFree(memory); return Err("无法准备剪贴板数据".into()); }
         ptr::copy_nonoverlapping(data.as_ptr(),bytes.cast(),data.len());
         GlobalUnlock(memory);
         if OpenClipboard(owner as HWND) == 0 {
             GlobalFree(memory);
             return Err("剪贴板正在使用，请重试".into());
         }
-        let ok = EmptyClipboard() != 0 && !SetClipboardData(CF_DIB as u32,memory).is_null();
+        let ok = EmptyClipboard() != 0 && !SetClipboardData(format,memory).is_null();
         let error = io::Error::last_os_error();
         CloseClipboard();
         if !ok { GlobalFree(memory); return Err(format!("无法复制截图：{error}")); }

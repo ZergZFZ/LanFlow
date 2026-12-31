@@ -1,0 +1,187 @@
+use super::*;
+
+const STYLE: Style = Style { color: 0x0055ee, width: 3 };
+
+fn drag(m: &mut Marks, tool: Tool, start: Point, end: Point) {
+    m.begin(tool, STYLE, start);
+    m.update(end, false);
+    m.finish();
+}
+
+fn starts(m: &Marks) -> Vec<Point> {
+    m.layers().map(|mark| mark.start).collect()
+}
+
+#[test]
+fn preview_cancel_and_noop_preserve_redo() {
+    let mut m = Marks::default();
+    drag(&mut m, Tool::Pen, (3, 4), (3, 4));
+    assert!(m.can_undo());
+    m.undo();
+    m.begin(Tool::Arrow, STYLE, (90, 60));
+    m.update((30, 12), false);
+    assert!(m.drawing());
+    let dirty = m.dirty().unwrap();
+    assert!(dirty.contains((30, 12)) && dirty.contains((90, 60)));
+    assert_eq!(starts(&m), [(90, 60)]);
+    m.cancel();
+    drag(&mut m, Tool::Arrow, (4, 4), (4, 4));
+    drag(&mut m, Tool::Eraser, (20, 20), (21, 21));
+    m.text((3, 4), STYLE, " \n\t".into());
+    m.clear();
+    assert!(m.can_redo() && !m.can_undo() && !m.drawing());
+    assert_eq!(m.dirty(), None);
+    m.redo();
+    assert_eq!(starts(&m), [(3, 4)]);
+    m.undo();
+    drag(&mut m, Tool::Highlight, (20, 20), (20, 20));
+    assert!(!m.can_redo());
+    assert_eq!(starts(&m), [(20, 20)]);
+}
+
+#[test]
+fn one_erase_gesture_restores_stacking_order_across_multiple_moves_and_clear() {
+    let mut m = Marks::default();
+    for x in [20, 150, 40, 80] {
+        drag(&mut m, Tool::Line, (x, 20), (x, 90));
+    }
+    let original = starts(&m);
+    m.begin(Tool::Eraser, STYLE, (20, 50));
+    m.update((110, 50), false);
+    assert_eq!(starts(&m), [(150, 20)]);
+    assert!(m.dirty().unwrap().contains((80, 90)));
+    m.cancel();
+    assert_eq!(starts(&m), original);
+    drag(&mut m, Tool::Eraser, (20, 50), (110, 50));
+    m.clear();
+    assert!(m.items.is_empty());
+    m.undo();
+    assert_eq!(starts(&m), [(150, 20)]);
+    m.undo();
+    assert_eq!(starts(&m), original);
+    m.redo();
+    m.redo();
+    assert!(m.items.is_empty());
+    m.undo();
+    m.undo();
+    assert_eq!(starts(&m), original);
+}
+
+#[test]
+fn eraser_respects_empty_interiors_and_coalesced_motion() {
+    let mut m = Marks::default();
+    for tool in [Tool::Ellipse, Tool::Rectangle] {
+        drag(&mut m, tool, (10, 10), (130, 90));
+    }
+    drag(&mut m, Tool::Eraser, (50, 50), (80, 50));
+    assert_eq!(m.items.len(), 2);
+    drag(&mut m, Tool::Eraser, (10, 10), (10, 10));
+    assert_eq!(m.items.len(), 1);
+    assert!(matches!(m.items[0].kind, Kind::Ellipse));
+    drag(&mut m, Tool::Eraser, (0, 50), (190, 50));
+    assert!(m.items.is_empty());
+}
+
+#[test]
+fn shift_snaps_from_anchor_and_releases_without_drift() {
+    let mut m = Marks::default();
+    for tool in [Tool::Rectangle, Tool::Ellipse, Tool::Mosaic] {
+        m.begin(tool, STYLE, (80, 100));
+        m.update((10, 119), true);
+        assert_eq!(m.layers().next().unwrap().end, (10, 170));
+        m.update((10, 119), false);
+        assert_eq!(m.layers().next().unwrap().end, (10, 119));
+        m.cancel();
+    }
+    for tool in [Tool::Line, Tool::Arrow, Tool::Pen, Tool::Highlight, Tool::Number] {
+        m.begin(tool, STYLE, (20, 20));
+        m.update((120, 30), true);
+        assert_eq!(m.layers().next().unwrap().end, (120, 20));
+        m.update((120, 110), true);
+        assert_eq!(m.layers().next().unwrap().end, (115, 115));
+        m.cancel();
+    }
+}
+
+#[test]
+fn smoothed_path_stays_in_bounds_and_preserves_tip() {
+    let mut m = Marks::default();
+    m.begin(Tool::Pen, STYLE, (-20, 3));
+    for p in [(100, 40), (60, 130), (80, 50), (80, 50)] {
+        m.update(p, false);
+    }
+    let bounds = m.dirty().unwrap();
+    m.finish();
+    let Kind::Ink { path, .. } = &m.items[0].kind else { panic!() };
+    let pts = path.points();
+    assert!(pts.len() > 4);
+    assert_eq!((pts[0].x, pts[0].y), (-20, 3));
+    let last = pts.last().unwrap();
+    assert_eq!((last.x, last.y), (80, 50));
+    assert!(pts.iter().all(|p| bounds.contains((p.x, p.y))));
+}
+
+#[test]
+fn number_sequence_follows_visible_history() {
+    let mut m = Marks::default();
+    for x in [10, 50, 90] {
+        drag(&mut m, Tool::Number, (x, 20), (x, 20));
+    }
+    m.undo();
+    drag(&mut m, Tool::Number, (150, 80), (320, 80));
+    assert!(matches!(m.items[2].kind, Kind::Number { value: 3, .. }));
+    assert!(m.items[2].bounds.contains((320, 80)));
+    m.clear();
+    drag(&mut m, Tool::Number, (10, 10), (10, 10));
+    assert!(matches!(m.items[0].kind, Kind::Number { value: 1, .. }));
+}
+
+#[test]
+fn dirty_closure_includes_transitive_mosaics_and_live_layer_only() {
+    let mut m = Marks::default();
+    drag(&mut m, Tool::Mosaic, (50, 15), (79, 30));
+    drag(&mut m, Tool::Mosaic, (20, 10), (60, 40));
+    drag(&mut m, Tool::Line, (5, 5), (150, 80));
+    drag(&mut m, Tool::Mosaic, (150, 10), (180, 30));
+    m.begin(Tool::Mosaic, STYLE, (70, 20));
+    m.update((110, 35), false);
+    let d = Rect::new(20, 10, 1, 1);
+    assert_eq!(m.expand_dirty(d), Rect::new(20, 10, 91, 31));
+    m.cancel();
+    assert_eq!(m.expand_dirty(d), Rect::new(20, 10, 60, 31));
+    let edge = Rect::new(80, 20, 10, 10);
+    assert_eq!(m.expand_dirty(edge), edge);
+}
+
+#[test]
+fn short_and_diagonal_arrow_caps_fit_the_dirty_box() {
+    let mut m = Marks::default();
+    for width in [1, 3, 12, 48] {
+        for end in [(1, 0), (4, -7), (-1, 1), (8, 500), (-190, 80), (-330, -120)] {
+            m.begin(Tool::Arrow, Style { width, ..STYLE }, (0, 0));
+            m.update(end, false);
+            let bounds = m.dirty().unwrap();
+            let head = geometry::cap((0, 0), end, width);
+            assert_eq!(head[0], end);
+            assert!(head.iter().all(|&p| bounds.contains(p)));
+            m.cancel();
+        }
+    }
+}
+
+#[test]
+fn multiline_text_has_measured_bounds_and_survives_clear() {
+    let mut m = Marks::default();
+    let at = (80, 50);
+    m.text(at, STYLE, "A&B".into());
+    let one = m.items[0].bounds;
+    let value = "A&B\n第二行";
+    m.text(at, STYLE, value.into());
+    m.clear();
+    m.undo();
+    let two = &m.items[1];
+    assert_eq!(two.start, at);
+    assert!(two.bounds.h > one.h && two.bounds.w >= one.w);
+    let Kind::Text(text) = &two.kind else { panic!() };
+    assert_eq!(String::from_utf16(text).unwrap(), value);
+}

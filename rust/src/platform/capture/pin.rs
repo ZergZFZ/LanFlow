@@ -3,10 +3,12 @@
 //! PinImage.cpp::prepare keeps source pixels; PinWindow.cpp::WM_MOUSEWHEEL
 //! accumulates partial notches and setZoom anchors the image at the cursor.
 //! Geometry.cpp::zoomSteps/nextZoom/maxZoom supply the percentage ladder
-//! and area-based cap, with a native window side limit added here.
+//! and area-based cap, with a native window side limit added here. As in
+//! PinWindow.cpp::rotate/flip/setOpacity and Geometry.cpp::nextOpacity,
+//! turns keep the window center and opacity changes in tenths (20% floor here).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
@@ -14,7 +16,7 @@ use std::{
     thread,
 };
 
-use image::RgbaImage;
+use image::{RgbaImage, imageops};
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -22,7 +24,10 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-            Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE},
+            Input::KeyboardAndMouse::{
+                GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_C, VK_CONTROL,
+                VK_ESCAPE, VK_H, VK_NUMPAD0, VK_R, VK_SHIFT, VK_V,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -38,12 +43,7 @@ pub fn open(image: Arc<RgbaImage>, x: i32, y: i32) -> Result<(), String> {
     thread::Builder::new()
         .name("flickd-pin".into())
         .spawn(move || {
-            let pin = Pin {
-                image,
-                zoom: Cell::new(1.0),
-                wheel: Cell::new(0),
-                drag: Cell::new(None),
-            };
+            let pin = Pin::new(image);
             // `pin` stays in this stack frame through the entire message loop.
             let hwnd = match unsafe { pin.create(x, y) } {
                 Ok(hwnd) => hwnd,
@@ -73,14 +73,75 @@ pub fn open(image: Arc<RgbaImage>, x: i32, y: i32) -> Result<(), String> {
     rx.recv().map_err(|_| "贴图线程提前退出".to_string())?
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transform {
+    Rotate,
+    Horizontal,
+    Vertical,
+}
+
+impl Transform {
+    fn apply(self, image: &mut Arc<RgbaImage>) {
+        // No permanent second bitmap. Flips reuse the buffer unless another
+        // owner still needs these pixels; a quarter turn swaps the dimensions.
+        match self {
+            Self::Rotate => *image = Arc::new(imageops::rotate90(image.as_ref())),
+            Self::Horizontal => imageops::flip_horizontal_in_place(Arc::make_mut(image)),
+            Self::Vertical => imageops::flip_vertical_in_place(Arc::make_mut(image)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Copy,
+    Transform(Transform),
+    Zoom(i32),
+    ResetZoom,
+    Opacity(i32),
+    ToggleTop,
+    Close,
+}
+
+fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<Command> {
+    match (key, ctrl, shift) {
+        (VK_ESCAPE, _, _) => Some(Command::Close),
+        (VK_C, true, false) => Some(Command::Copy),
+        (VK_R, false, false) => Some(Command::Transform(Transform::Rotate)),
+        (VK_H, false, false) => Some(Command::Transform(Transform::Horizontal)),
+        (VK_V, false, false) => Some(Command::Transform(Transform::Vertical)),
+        (VK_0 | VK_NUMPAD0, false, false) => Some(Command::ResetZoom),
+        _ => None,
+    }
+}
+
 struct Pin {
-    image: Arc<RgbaImage>,
+    image: RefCell<Arc<RgbaImage>>,
     zoom: Cell<f64>,
     wheel: Cell<i32>,
+    opacity: Cell<u8>, // tenths
+    opacity_wheel: Cell<i32>,
     drag: Cell<Option<(i32, i32)>>,
 }
 
 impl Pin {
+    fn new(image: Arc<RgbaImage>) -> Self {
+        Self {
+            image: RefCell::new(image),
+            zoom: Cell::new(1.0),
+            wheel: Cell::new(0),
+            opacity: Cell::new(10),
+            opacity_wheel: Cell::new(0),
+            drag: Cell::new(None),
+        }
+    }
+
+    // Paint and copy always see the same full-resolution orientation. Hold an
+    // Arc, never a RefCell guard, across potentially reentrant Win32 calls.
+    fn snapshot(&self) -> Arc<RgbaImage> {
+        Arc::clone(&self.image.borrow())
+    }
+
     /// # Safety
     /// The caller must keep `self` alive and unmoved until the HWND is destroyed.
     unsafe fn create(&self, x: i32, y: i32) -> Result<HWND, String> {
@@ -103,9 +164,10 @@ impl Pin {
                 }
                 Ok(())
             }).clone()?;
+            let (width, height) = self.image.borrow().dimensions();
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST, name, w!("FlickD 贴图"), WS_POPUP,
-                x, y, self.image.width() as i32, self.image.height() as i32,
+                x, y, width as i32, height as i32,
                 null_mut(), null_mut(), instance, null(),
             );
             if hwnd.is_null() {
@@ -130,8 +192,9 @@ impl Pin {
             header: BITMAPINFOHEADER,
             masks: [u32; 3],
         }
-        let width = self.image.width() as i32;
-        let height = self.image.height() as i32;
+        let image = self.snapshot();
+        let width = image.width() as i32;
+        let height = image.height() as i32;
         unsafe {
             let dib = RgbaDib {
                 header: BITMAPINFOHEADER {
@@ -153,7 +216,7 @@ impl Pin {
                 SetBrushOrgEx(dc, 0, 0, null_mut());
                 StretchDIBits(
                     dc, 0, 0, area.right, area.bottom, 0, 0, width, height,
-                    self.image.as_raw().as_ptr().cast(), (&raw const dib).cast(),
+                    image.as_raw().as_ptr().cast(), (&raw const dib).cast(),
                     DIB_RGB_COLORS, SRCCOPY,
                 );
             }
@@ -161,19 +224,26 @@ impl Pin {
         }
     }
 
-    fn resize(&self, hwnd: HWND, anchor: POINT, zoom: f64) {
-        let Some(rect) = bounds(hwnd) else { return };
+    fn resize(&self, hwnd: HWND, anchor: Option<POINT>, zoom: f64, (w, h): (u32, u32)) -> bool {
+        let Some(rect) = bounds(hwnd) else { return false };
         let scale = |n: u32| ((n as f64 * zoom).round() as i32).max(1);
-        let width = scale(self.image.width());
-        let height = scale(self.image.height());
-        let x = anchored(rect.left, rect.right, anchor.x, width);
-        let y = anchored(rect.top, rect.bottom, anchor.y, height);
-        if place(hwnd, anchor, x, y, width, height) {
-            self.zoom.set(zoom);
-            if self.drag.get().is_some() {
-                self.start_drag(hwnd, anchor);
-            }
+        let (width, height) = (scale(w), scale(h));
+        let (point, x, y) = match anchor {
+            Some(p) => (
+                p,
+                anchored(rect.left, rect.right, p.x, width),
+                anchored(rect.top, rect.bottom, p.y, height),
+            ),
+            None => centered(rect, width, height),
+        };
+        if !place(hwnd, point, x, y, width, height) {
+            return false;
         }
+        self.zoom.set(zoom);
+        if self.drag.get().is_some() && let Some(p) = cursor() {
+            self.start_drag(hwnd, p);
+        }
+        true
     }
 
     fn start_drag(&self, hwnd: HWND, cursor: POINT) {
@@ -183,44 +253,127 @@ impl Pin {
         }
     }
 
+    fn wheel_command(&self, ctrl: bool, delta: i16) -> Option<Command> {
+        // Touchpads can send a fraction of a notch before Ctrl changes state.
+        let wheel = if ctrl { &self.opacity_wheel } else { &self.wheel };
+        let (steps, remainder) = wheel_steps(wheel.get(), delta);
+        wheel.set(remainder);
+        match (steps, ctrl) {
+            (0, _) => None,
+            (_, true) => Some(Command::Opacity(steps)),
+            (_, false) => Some(Command::Zoom(steps)),
+        }
+    }
+
+    fn change_opacity(&self, hwnd: HWND, steps: i32) {
+        let (tenths, alpha) = next_opacity(self.opacity.get(), steps);
+        if tenths == self.opacity.get() {
+            return;
+        }
+        unsafe {
+            // Only pay for a layered window's redirected surface while translucent.
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let layered = style & WS_EX_LAYERED != 0;
+            if !layered && SetWindowLongW(hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED) as i32) == 0 {
+                return;
+            }
+            let ok = SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) != 0;
+            if ok {
+                self.opacity.set(tenths);
+            }
+            if (ok && tenths == 10) || (!ok && !layered) {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, (style & !WS_EX_LAYERED) as i32);
+            }
+            if !layered || tenths == 10 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn execute(&self, hwnd: HWND, command: Command, anchor: Option<POINT>) {
+        let (w, h) = self.image.borrow().dimensions();
+        match command {
+            Command::Copy => {
+                if let Err(error) = super::copy_image(&self.snapshot(), hwnd as isize) {
+                    let text: Vec<_> = error.encode_utf16().chain([0]).collect();
+                    unsafe { MessageBoxW(hwnd, text.as_ptr(), w!("复制失败"), MB_ICONERROR) };
+                }
+            }
+            Command::Transform(transform) => {
+                if transform == Transform::Rotate && w != h
+                    && !self.resize(hwnd, None, self.zoom.get(), (h, w))
+                {
+                    return;
+                }
+                transform.apply(&mut self.image.borrow_mut());
+                // Square rotations and flips do not cause a WM_SIZE.
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+            }
+            Command::Zoom(steps) => {
+                let zoom = next_zoom(self.zoom.get(), steps, (w, h));
+                if zoom != self.zoom.get() {
+                    self.resize(hwnd, anchor, zoom, (w, h));
+                }
+            }
+            Command::ResetZoom => {
+                self.wheel.set(0);
+                self.resize(hwnd, anchor, 1.0, (w, h));
+            }
+            Command::Opacity(steps) => self.change_opacity(hwnd, steps),
+            Command::ToggleTop => unsafe {
+                let top = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                let after = if top { HWND_NOTOPMOST } else { HWND_TOPMOST };
+                SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            },
+            Command::Close => unsafe { DestroyWindow(hwnd); },
+        }
+    }
+
     fn menu(&self, hwnd: HWND, cursor: POINT) {
+        let items = [
+            (Some(Command::Copy), w!("复制图片\tCtrl+C")),
+            (None, null()),
+            (Some(Command::Transform(Transform::Rotate)), w!("顺时针旋转 90°\tR")),
+            (Some(Command::Transform(Transform::Horizontal)), w!("水平翻转\tH")),
+            (Some(Command::Transform(Transform::Vertical)), w!("垂直翻转\tV")),
+            (None, null()),
+            (Some(Command::Zoom(1)), w!("放大\t滚轮向上")),
+            (Some(Command::Zoom(-1)), w!("缩小\t滚轮向下")),
+            (Some(Command::ResetZoom), w!("原尺寸\t0")),
+            (Some(Command::Opacity(1)), w!("更不透明\tCtrl+滚轮向上")),
+            (Some(Command::Opacity(-1)), w!("更透明\tCtrl+滚轮向下")),
+            (None, null()),
+            (Some(Command::ToggleTop), w!("置顶")),
+            (Some(Command::Close), w!("关闭\tEsc")),
+        ];
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
             let top = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
-            let check = if top { MF_CHECKED } else { MF_UNCHECKED };
-            AppendMenuW(menu, MF_STRING, 1, w!("复制"));
-            AppendMenuW(menu, MF_STRING, 2, w!("原尺寸"));
-            AppendMenuW(menu, MF_STRING | check, 3, w!("置顶"));
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, 4, w!("关闭\tEsc"));
+            for (i, &(command, label)) in items.iter().enumerate() {
+                let flags = match command {
+                    None => MF_SEPARATOR,
+                    Some(Command::ToggleTop) if top => MF_STRING | MF_CHECKED,
+                    Some(Command::Opacity(steps))
+                        if next_opacity(self.opacity.get(), steps).0 == self.opacity.get() =>
+                    {
+                        MF_STRING | MF_GRAYED
+                    }
+                    _ => MF_STRING,
+                };
+                AppendMenuW(menu, flags, i + 1, label);
+            }
             let choice = TrackPopupMenu(
                 menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 cursor.x, cursor.y, 0, hwnd, null(),
             );
             DestroyMenu(menu);
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            match choice {
-                1 => {
-                    if let Err(error) = super::copy_image(&self.image, hwnd as isize) {
-                        let text: Vec<_> = error.encode_utf16().chain([0]).collect();
-                        MessageBoxW(hwnd, text.as_ptr(), w!("复制失败"), MB_ICONERROR);
-                    }
-                }
-                2 => {
-                    self.wheel.set(0);
-                    self.resize(hwnd, cursor, 1.0);
-                }
-                3 => {
-                    let after = if top { HWND_NOTOPMOST } else { HWND_TOPMOST };
-                    SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-                4 => { DestroyWindow(hwnd); }
-                _ => {}
+            if choice > 0 && IsWindow(hwnd) != 0
+                && let Some(&(Some(command), _)) = items.get(choice as usize - 1)
+            {
+                self.execute(hwnd, command, Some(cursor));
             }
         }
     }
@@ -255,14 +408,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_MOUSEWHEEL => {
-                let (steps, remainder) = wheel_steps(pin.wheel.get(), (wp >> 16) as i16);
-                pin.wheel.set(remainder);
-                if steps != 0 {
+                // MK_CONTROL is behind windows-sys's optional SystemServices feature.
+                const MK_CONTROL: usize = 0x0008;
+                if let Some(command) = pin.wheel_command(wp & MK_CONTROL != 0, (wp >> 16) as i16) {
                     let point = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
-                    let zoom = next_zoom(pin.zoom.get(), steps, pin.image.dimensions());
-                    if zoom != pin.zoom.get() {
-                        pin.resize(hwnd, point, zoom);
-                    }
+                    pin.execute(hwnd, command, Some(point));
                 }
             }
             WM_RBUTTONUP => {
@@ -271,7 +421,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
             WM_LBUTTONDBLCLK | WM_CLOSE => { DestroyWindow(hwnd); }
-            WM_KEYDOWN if wp == VK_ESCAPE as usize => { DestroyWindow(hwnd); }
+            WM_KEYDOWN => {
+                let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let Some(command) = shortcut(wp as u16, ctrl, shift) else {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                };
+                // Ignore auto-repeat, especially for large rotations and copies.
+                if lp & (1 << 30) == 0 {
+                    pin.execute(hwnd, command, None);
+                }
+            }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
@@ -322,6 +482,20 @@ fn anchored(start: i32, end: i32, cursor: i32, new_size: i32) -> i32 {
     (cursor as f64 - fraction * new_size as f64).round() as i32
 }
 
+fn centered(rect: RECT, width: i32, height: i32) -> (POINT, i32, i32) {
+    // Keep the same physical center pixel even across odd/even size changes.
+    let point = POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    };
+    (point, point.x - width / 2, point.y - height / 2)
+}
+
+fn next_opacity(tenths: u8, steps: i32) -> (u8, u8) {
+    let value = (i32::from(tenths) + steps).clamp(2, 10);
+    (value as u8, ((value * 255 + 5) / 10) as u8)
+}
+
 fn wheel_steps(previous: i32, delta: i16) -> (i32, i32) {
     let total = previous + i32::from(delta);
     (total / WHEEL_DELTA as i32, total % WHEEL_DELTA as i32)
@@ -354,6 +528,73 @@ fn next_zoom(zoom: f64, steps: i32, (width, height): (u32, u32)) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orientation_is_lossless_and_flips_follow_the_displayed_axes() {
+        let source = Arc::new(RgbaImage::from_fn(3, 2, |x, y| {
+            let n = (3 * y + x + 1) as u8;
+            image::Rgba([n, 10 + n, 20 + n, 255 - n])
+        }));
+        let pin = Pin::new(source.clone());
+        let values = || pin.snapshot().pixels().map(|p| p[0]).collect::<Vec<_>>();
+        Transform::Rotate.apply(&mut pin.image.borrow_mut());
+        assert_eq!(pin.snapshot().dimensions(), (2, 3));
+        assert_eq!(values(), [4, 1, 5, 2, 6, 3]);
+        let buffer = pin.snapshot().as_raw().as_ptr();
+        Transform::Horizontal.apply(&mut pin.image.borrow_mut());
+        assert_eq!(values(), [1, 4, 2, 5, 3, 6]);
+        Transform::Vertical.apply(&mut pin.image.borrow_mut());
+        assert_eq!(values(), [3, 6, 2, 5, 1, 4]);
+        assert_eq!(pin.snapshot().as_raw().as_ptr(), buffer);
+        Transform::Rotate.apply(&mut pin.image.borrow_mut());
+        assert_eq!(pin.snapshot(), source);
+    }
+
+    #[test]
+    fn shared_pixels_are_not_modified_by_a_flip() {
+        let mut image = Arc::new(RgbaImage::from_fn(2, 1, |x, _| image::Rgba([x as u8; 4])));
+        let source = image.clone();
+        Transform::Horizontal.apply(&mut image);
+        assert_eq!(source.get_pixel(0, 0)[0], 0);
+        assert_eq!(image.get_pixel(0, 0)[0], 1);
+    }
+
+    #[test]
+    fn opacity_is_clamped_and_wheel_modes_do_not_share_partial_steps() {
+        assert_eq!(next_opacity(10, -1), (9, 230));
+        assert_eq!(next_opacity(9, -100), (2, 51));
+        assert_eq!(next_opacity(2, 100), (10, 255));
+        let pin = Pin::new(Arc::new(RgbaImage::new(1, 1)));
+        assert_eq!(pin.wheel_command(false, 90), None);
+        assert_eq!(pin.wheel_command(true, -60), None);
+        assert_eq!(pin.wheel_command(false, 30), Some(Command::Zoom(1)));
+        assert_eq!(pin.wheel_command(true, -60), Some(Command::Opacity(-1)));
+    }
+
+    #[test]
+    fn keyboard_commands_match_their_modifiers() {
+        assert_eq!(shortcut(VK_C, true, false), Some(Command::Copy));
+        assert_eq!(shortcut(VK_C, false, false), None);
+        assert_eq!(shortcut(VK_V, true, false), None);
+        assert_eq!(shortcut(VK_R, false, true), None);
+        for key in [VK_0, VK_NUMPAD0] {
+            assert_eq!(shortcut(key, false, false), Some(Command::ResetZoom));
+        }
+        for (key, transform) in [(VK_R, Transform::Rotate), (VK_H, Transform::Horizontal),
+                                 (VK_V, Transform::Vertical)] {
+            assert_eq!(shortcut(key, false, false), Some(Command::Transform(transform)));
+        }
+    }
+
+    #[test]
+    fn rotations_keep_the_center_without_drift_on_a_negative_monitor() {
+        let before = RECT { left: -990, top: -100, right: -689, bottom: 100 };
+        let (center, x, y) = centered(before, 200, 301);
+        assert_eq!((center.x, center.y), (-840, 0));
+        let after = RECT { left: x, top: y, right: x + 200, bottom: y + 301 };
+        let (_, left, top) = centered(after, 301, 200);
+        assert_eq!((left, top), (before.left, before.top));
+    }
 
     #[test]
     fn high_resolution_wheel_preserves_signed_remainder() {

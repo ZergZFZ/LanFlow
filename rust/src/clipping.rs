@@ -3,7 +3,7 @@ use flickd_preview::platform::{capture::{self, Action}, desktop};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 enum Output { Cancelled, Message(&'static str), Pinned, Text(String), Save(Arc<image::RgbaImage>) }
 
@@ -19,15 +19,23 @@ impl Launcher {
         cx.spawn_in(win, async move |view,cx| {
             let was_visible = desktop::is_visible(hwnd);
             if was_visible { desktop::hide(hwnd); }
-            // Wait for the compositor to remove the panel from the frozen frame.
-            Timer::after(Duration::from_millis(120)).await;
+            // Invisible hotkey captures need no delay. If we just hid the panel,
+            // synchronize with one compositor presentation off the GPUI thread.
             let Ok(job) = view.update_in(cx, |_,_,cx| cx.background_executor().spawn(async move {
+                if was_visible {
+                    unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush(); }
+                }
                 let Some(shot) = capture::snip::select()? else { return Ok(Output::Cancelled); };
                 let image = Arc::new(shot.image);
                 match shot.action {
                     Action::Copy => { capture::copy_image(&image,hwnd)?; Ok(Output::Message("截图已复制")) }
                     Action::Pin => { capture::pin::open(image,shot.x,shot.y)?; Ok(Output::Pinned) }
                     Action::Ocr => capture::ocr::recognize(&image).map(Output::Text),
+                    Action::CopyText => {
+                        let text = capture::ocr::recognize(&image)?;
+                        capture::copy_text(&text,hwnd)?;
+                        Ok(Output::Message("识别文字已复制"))
+                    }
                     Action::Save => Ok(Output::Save(image)),
                 }
             })) else { return; };

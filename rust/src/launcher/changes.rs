@@ -125,6 +125,7 @@ impl Launcher {
         view.update_in(cx, |app,win,cx| {
             assert!(app.data.items.is_empty());
             app.open_settings(win,cx);
+            app.smoke_shortcut_draft(win,cx);
         }).unwrap();
         for page in 0..5 {
             view.update_in(cx, |app,_,cx| {

@@ -4,7 +4,57 @@ use gpui_component::{Theme, ThemeMode};
 
 type Actions = async_channel::Receiver<TrayAction>;
 type Binding = (Hotkey, async_channel::Receiver<()>);
-const CAPTURE_KEY: &str = "Ctrl+Alt+S";
+
+fn register(role: &str, key: &str) -> Result<Binding, String> {
+    Hotkey::with_binding(key).map_err(|error| format!(
+        "{role}快捷键 {key} 不可用，可能被系统或其他程序占用。请换一个组合键。{error}"
+    ))
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Rebind {
+    swap: bool,
+    panel: bool,
+    capture: bool,
+}
+
+impl Rebind {
+    // A key moving between actions is already ours. Transfer its guard only
+    // after commit, rather than unregistering it or competing with ourselves.
+    fn plan(mut live: [Option<&str>; 2], next: &Prefs) -> Self {
+        let panel = (!next.hotkey.is_empty()).then_some(next.hotkey.as_str());
+        let capture = next.capture_binding();
+        let swap = (panel.is_some() && panel == live[1]) || (capture.is_some() && capture == live[0]);
+        if swap { live.swap(0, 1); }
+        Self { swap, panel: panel != live[0], capture: capture != live[1] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Prefs, Rebind};
+
+    #[test]
+    fn rebind_only_changed_or_missing_guards_and_reuse_transferred_keys() {
+        let live = [Some("Ctrl+Alt+F10"), Some("Ctrl+Alt+S")];
+        let mut next = Prefs { capture_key: true, ..Prefs::default() };
+        assert_eq!(Rebind::plan(live, &next), Rebind::default());
+        let capture_only = Rebind { capture: true, ..Rebind::default() };
+        assert_eq!(Rebind::plan([live[0], None], &next), capture_only);
+        next.capture_hotkey = "Ctrl+Shift+A".into();
+        assert_eq!(Rebind::plan(live, &next), capture_only);
+        next.capture_key = false;
+        assert_eq!(Rebind::plan(live, &next), capture_only);
+        assert_eq!(Rebind::plan([live[0], None], &next), Rebind::default());
+        next.hotkey = "Ctrl+Alt+S".into();
+        assert_eq!(Rebind::plan(live, &next), Rebind { swap: true, ..capture_only });
+        next.capture_key = true;
+        next.capture_hotkey = "Ctrl+Alt+F10".into();
+        assert_eq!(Rebind::plan(live, &next), Rebind { swap: true, ..Rebind::default() });
+        next.hotkey = "Ctrl,Ctrl".into();
+        assert_eq!(Rebind::plan(live, &next), Rebind { swap: true, panel: true, capture: false });
+    }
+}
 
 #[derive(Default)]
 pub struct Shell {
@@ -15,8 +65,9 @@ pub struct Shell {
     no_motion: bool,
     hwnd: isize,
     revision: u64,
-    binding: u64,
-    capture_revision: u64,
+    binding_serial: u64,
+    panel_id: u64,
+    capture_id: u64,
     capture_binding: Option<Hotkey>,
     events: Vec<Actions>,
     tray: Option<Tray>,
@@ -102,15 +153,15 @@ impl Launcher {
             }).detach();
         }
         if self.shell.integrated && !self.prefs.hotkey.is_empty() {
-            match Hotkey::with_binding(&self.prefs.hotkey) {
-                Ok(binding) => self.listen(Some(binding),win,cx),
+            match register("面板", &self.prefs.hotkey) {
+                Ok(binding) => self.listen(false, Some(binding),win,cx),
                 Err(e) => self.message = e,
             }
         }
-        if self.shell.integrated && self.prefs.capture_key {
-            match Hotkey::with_binding(CAPTURE_KEY) {
-                Ok(binding) => self.listen_capture(Some(binding),win,cx),
-                Err(e) => self.message = format!("截图快捷键不可用：{e}"),
+        if self.shell.integrated && let Some(key) = self.prefs.capture_binding() {
+            match register("截图", key) {
+                Ok(binding) => self.listen(true, Some(binding),win,cx),
+                Err(e) => self.message = e,
             }
         }
         cx.observe_window_activation(win, |app, win, cx| {
@@ -182,14 +233,20 @@ impl Launcher {
         }).detach();
     }
 
-    fn listen(&mut self, binding: Option<Binding>, win: &Window, cx: &Context<Self>) {
-        self.shell.binding += 1;
-        let revision = self.shell.binding;
-        self.hotkey = binding.map(|(guard, events)| {
+    fn listen(&mut self, capture: bool, binding: Option<Binding>, win: &Window, cx: &Context<Self>) {
+        self.shell.binding_serial += 1;
+        let id = self.shell.binding_serial;
+        let guard = binding.map(|(guard, events)| {
             cx.spawn_in(win, async move |this, cx| {
                 while events.recv().await.is_ok() {
                     if this.update_in(cx, |app, win, cx| {
-                        if app.shell.binding != revision || app.saving || app.capture_busy { return; }
+                        if app.saving || app.capture_busy { return; }
+                        let capture = app.shell.capture_id == id;
+                        if !capture && app.shell.panel_id != id { return; }
+                        // RegisterHotKey consumes these chords before GPUI sees KeyDown.
+                        if app.settings.is_some() && desktop::is_active(app.shell.hwnd)
+                            && app.record_registered_shortcut(capture, win, cx) { return; }
+                        if capture { app.begin_capture(win,cx); return; }
                         if desktop::is_active(app.shell.hwnd) {
                             if !app.has_modal() && !app.composing(win,cx) { app.collapse(win,cx); }
                         } else { app.show(false,win,cx); }
@@ -198,21 +255,13 @@ impl Launcher {
             }).detach();
             guard
         });
-    }
-
-    fn listen_capture(&mut self, binding: Option<Binding>, win: &Window, cx: &Context<Self>) {
-        self.shell.capture_revision += 1;
-        let revision = self.shell.capture_revision;
-        self.shell.capture_binding = binding.map(|(guard,events)| {
-            cx.spawn_in(win, async move |this,cx| {
-                while events.recv().await.is_ok() {
-                    if this.update_in(cx, |app,win,cx| {
-                        if app.shell.capture_revision == revision { app.begin_capture(win,cx); }
-                    }).is_err() { break; }
-                }
-            }).detach();
-            guard
-        });
+        if capture {
+            self.shell.capture_id = id;
+            self.shell.capture_binding = guard;
+        } else {
+            self.shell.panel_id = id;
+            self.hotkey = guard;
+        }
     }
 
     // Run native moves outside update_in: WM_DPICHANGED and focus notifications
@@ -330,21 +379,24 @@ impl Launcher {
         let integrated = self.shell.integrated;
         let old_startup = self.startup;
         let change_login = integrated && startup != old_startup;
-        let rebind = integrated && (next.hotkey != self.prefs.hotkey
-            || (self.settings.is_some() && !next.hotkey.is_empty() && self.hotkey.is_none()));
-        let rebind_capture = integrated && (next.capture_key != self.prefs.capture_key
-            || (self.settings.is_some() && next.capture_key && self.shell.capture_binding.is_none()));
+        let plan = if integrated && (self.settings.is_some() || next.hotkey != self.prefs.hotkey
+            || next.capture_binding() != self.prefs.capture_binding()) {
+            Rebind::plan([
+                self.hotkey.as_ref().map(|_| self.prefs.hotkey.as_str()),
+                self.shell.capture_binding.as_ref().map(|_| self.prefs.capture_hotkey.as_str()),
+            ], &next)
+        } else { Rebind::default() };
         self.saving = true;
         self.message = "正在保存设置…".into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             // Keep the existing registration alive until both commits succeed.
             let result = (|| -> Result<(Option<Binding>,Option<Binding>),String> {
-                let binding = if rebind && !next.hotkey.is_empty() {
-                    Some(Hotkey::with_binding(&next.hotkey)?)
+                let binding = if plan.panel && !next.hotkey.is_empty() {
+                    Some(register("面板", &next.hotkey)?)
                 } else { None };
-                let capture_binding = if rebind_capture && next.capture_key {
-                    Some(Hotkey::with_binding(CAPTURE_KEY)?)
+                let capture_binding = if plan.capture && next.capture_key {
+                    Some(register("截图", &next.capture_hotkey)?)
                 } else { None };
                 if change_login { desktop::set_startup(startup)?; }
                 if let Err(error) = next.save(&mut store) {
@@ -367,8 +419,12 @@ impl Launcher {
                 match result {
                     Err(error) => app.message = error,
                     Ok((binding,capture_binding)) => {
-                        if rebind { app.listen(binding,win,cx); }
-                        if rebind_capture { app.listen_capture(capture_binding,win,cx); }
+                        if plan.swap {
+                            std::mem::swap(&mut app.hotkey, &mut app.shell.capture_binding);
+                            std::mem::swap(&mut app.shell.panel_id, &mut app.shell.capture_id);
+                        }
+                        if plan.panel { app.listen(false,binding,win,cx); }
+                        if plan.capture { app.listen(true,capture_binding,win,cx); }
                         if next.density != app.prefs.density || next.icon_size != app.prefs.icon_size
                             || next.labels != app.prefs.labels { app.reset_scroll(); }
                         app.prefs = next;

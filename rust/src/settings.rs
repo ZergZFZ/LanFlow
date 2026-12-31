@@ -1,7 +1,9 @@
 //! A settings session owns its draft and controls. Only Save hands values to Launcher.
 mod pages;
+mod shortcut;
 
 use crate::{launcher::Launcher, panel::Palette, prefs::Prefs};
+use shortcut::Shortcut;
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::{self, InputEvent, InputState},
@@ -25,12 +27,15 @@ pub struct Settings {
     draft: Prefs,
     startup: bool,
     hotkey: Entity<InputState>,
+    capture_hotkey: Entity<InputState>,
+    recording: Option<Shortcut>,
+    record_focus: [FocusHandle; 2],
     icon_size: Entity<SliderState>,
     opacity: Entity<SliderState>,
     focus: FocusHandle,
     save_focus: FocusHandle,
     scroll: ScrollHandle,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 7],
 }
 
 impl Settings {
@@ -39,11 +44,18 @@ impl Settings {
     }
 
     pub(crate) fn smoke_page(&mut self, index: usize) {
-        self.page = PAGES[index].0;
+        self.select_page(PAGES[index].0);
+    }
+
+    fn select_page(&mut self, page: Page) {
+        self.recording = None;
+        self.page = page;
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     fn composing(&self, win: &mut Window, cx: &mut Context<Launcher>) -> bool {
-        self.hotkey.update(cx, |input, cx| input.marked_text_range(win, cx).is_some())
+        [&self.hotkey, &self.capture_hotkey].into_iter().any(|field|
+            field.update(cx, |input, cx| input.marked_text_range(win, cx).is_some()))
     }
 
     fn tab(&self, reverse: bool, win: &mut Window, cx: &mut Context<Launcher>) {
@@ -63,6 +75,7 @@ impl Settings {
     fn values(&self, cx: &App) -> Prefs {
         let mut next = self.draft.clone();
         next.hotkey = self.hotkey.read(cx).value().trim().to_owned();
+        next.capture_hotkey = self.capture_hotkey.read(cx).value().trim().to_owned();
         next.icon_size = self.icon_size.read(cx).value().end() as u8;
         next.opacity = self.opacity.read(cx).value().end() as u8;
         next
@@ -75,27 +88,38 @@ impl Launcher {
         let mut draft = self.prefs.clone();
         draft.dark = self.dark;
         let hotkey = cx.new(|cx| InputState::new(win, cx)
-            .default_value(draft.hotkey.clone()).placeholder("留空以禁用全局快捷键"));
+            .default_value(draft.hotkey.clone()).placeholder("留空以禁用面板快捷键"));
+        let capture_hotkey = cx.new(|cx| InputState::new(win, cx)
+            .default_value(draft.capture_hotkey.clone()).placeholder("例如 Ctrl+Alt+S"));
         let icon_size = cx.new(|_| SliderState::new().min(32.).max(64.).default_value(draft.icon_size as f32));
         let opacity = cx.new(|_| SliderState::new().min(35.).max(95.).default_value(draft.opacity as f32));
         let slider_changed = |this: &mut Self, _: Entity<SliderState>, _: &SliderEvent, cx: &mut Context<Self>| {
             this.message.clear();
             cx.notify();
         };
+        let input_changed = |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
+            if matches!(event, InputEvent::Change) {
+                this.message.clear();
+                cx.notify();
+            }
+        };
+        let record_focus = [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)];
         let subscriptions = [
             cx.subscribe(&icon_size, slider_changed),
             cx.subscribe(&opacity, slider_changed),
-            cx.subscribe(&hotkey, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.message.clear();
-                    cx.notify();
-                }
+            cx.subscribe(&hotkey, input_changed),
+            cx.subscribe(&capture_hotkey, input_changed),
+            cx.on_blur(&record_focus[0], win, |this, _, cx| { this.stop_recording(Some(Shortcut::Panel), cx); }),
+            cx.on_blur(&record_focus[1], win, |this, _, cx| { this.stop_recording(Some(Shortcut::Capture), cx); }),
+            cx.observe_window_activation(win, |this, win, cx| {
+                if !win.is_window_active() { this.stop_recording(None, cx); }
             }),
         ];
         let focus = cx.focus_handle();
         focus.focus(win);
         self.settings = Some(Settings {
-            page: Page::General, draft, startup: self.startup, hotkey, icon_size, opacity,
+            page: Page::General, draft, startup: self.startup, hotkey, capture_hotkey,
+            recording: None, record_focus, icon_size, opacity,
             focus, save_focus: cx.focus_handle().tab_stop(true), scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         });
@@ -118,10 +142,12 @@ impl Launcher {
     fn reset_settings_draft(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &mut self.settings else { return; };
         if self.saving || s.composing(win, cx) { return; }
+        s.recording = None;
         s.draft = Prefs::default();
         // Windows startup isn't a preference. Discard any pending change, never opt in.
         s.startup = self.startup;
         s.hotkey.update(cx, |v, cx| v.set_value(s.draft.hotkey.clone(), win, cx));
+        s.capture_hotkey.update(cx, |v, cx| v.set_value(s.draft.capture_hotkey.clone(), win, cx));
         s.icon_size.update(cx, |v, cx| v.set_value(s.draft.icon_size as f32, win, cx));
         s.opacity.update(cx, |v, cx| v.set_value(s.draft.opacity as f32, win, cx));
         if s.page == Page::Appearance {
@@ -133,6 +159,7 @@ impl Launcher {
     }
 
     pub(crate) fn save_settings_draft(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.stop_recording(None, cx);
         let Some(s) = &self.settings else { return; };
         if self.saving || !self.can_configure() || s.composing(win, cx) { return; }
         self.message.clear();
@@ -175,6 +202,7 @@ impl Launcher {
                 // InputState::escape clears the marked range. Check before it bubbles.
                 if let Some(s) = &this.settings && s.composing(win, cx) { return; }
                 cx.stop_propagation();
+                if this.stop_recording(None, cx) { return; }
                 this.close_settings(win, cx);
             }))
             .on_action(|_: &input::Escape, _, cx| cx.stop_propagation())
@@ -225,8 +253,7 @@ impl Ui<'_, '_> {
                     if this.saving || s.composing(win, cx) { return; }
                     let was_preview = s.page == Page::Appearance;
                     if s.page == Page::Data && page != Page::Data { this.transfer = Default::default(); }
-                    s.page = page;
-                    s.scroll.set_offset(point(px(0.), px(0.)));
+                    s.select_page(page);
                     if page == Page::Hotkey {
                         s.hotkey.update(cx, |input, cx| input.focus(win, cx));
                     }
