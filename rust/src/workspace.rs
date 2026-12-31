@@ -1,0 +1,634 @@
+use pinyin::ToPinyin;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    cmp::Reverse,
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub struct Workspace {
+    pub groups: Vec<String>,
+    pub items: Vec<Item>,
+    pub notice: String,
+}
+
+#[derive(Debug)]
+pub struct Item {
+    pub name: String,
+    pub path: String,
+    pub group: usize,
+    pub enabled: bool,
+    pub icon: Option<String>,
+    use_count: i64,
+    launch_allowed: bool,
+    labels: Vec<Label>,
+    path_key: String,
+}
+
+#[derive(Debug)]
+struct Label {
+    text: String,
+    initials: String,
+    exact_rank: u8,
+}
+
+impl Label {
+    fn new(text: &str, exact_rank: u8) -> Self {
+        Self {
+            text: text.to_lowercase(),
+            initials: initials(text),
+            exact_rank,
+        }
+    }
+
+    fn score(&self, query: &str, query_initials: &str) -> u8 {
+        if self.text == query {
+            self.exact_rank
+        } else if self.text.starts_with(query) {
+            5
+        } else if !query_initials.is_empty() && self.initials.starts_with(query_initials) {
+            4
+        } else if self.text.contains(query) {
+            3
+        } else if !query_initials.is_empty() && self.initials.contains(query_initials) {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+fn initials(text: &str) -> String {
+    let mut result = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            result.push(ch.to_ascii_lowercase());
+        } else if let Some(pinyin) = ch.to_pinyin() {
+            result.extend(pinyin.plain().chars().take(1));
+        }
+    }
+    result
+}
+
+impl Item {
+    fn new(raw: WpfItem, group: usize, directory: &Path) -> Self {
+        let raw_name = raw.name.as_deref().map(str::trim).unwrap_or_default();
+        let mut name = raw_name;
+        for suffix in [".lnk", ".desktop"] {
+            if raw_name
+                .get(raw_name.len().saturating_sub(suffix.len())..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+            {
+                name = &raw_name[..raw_name.len() - suffix.len()];
+                break;
+            }
+        }
+        let name = if name.trim().is_empty() {
+            "未命名项目"
+        } else {
+            name
+        };
+        let mut labels = vec![Label::new(name, 7)];
+        if !raw_name.is_empty() && raw_name != name {
+            labels.push(Label::new(raw_name, 7));
+        }
+        for alias in raw
+            .aliases
+            .as_deref()
+            .unwrap_or_default()
+            .split([',', '，', '、', ';', '；'])
+        {
+            if !alias.trim().is_empty() {
+                labels.push(Label::new(alias.trim(), 6));
+            }
+        }
+        let path = raw.path.unwrap_or_default();
+        let launch_allowed = raw.enabled
+            && raw.kind.as_deref().is_none_or(|kind| kind.eq_ignore_ascii_case("app"))
+            && raw.command.as_deref().is_none_or(|text| text.trim().is_empty())
+            && safe_target(&path).is_some();
+        let icon = raw
+            .icon
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .and_then(|text| {
+                let path = Path::new(text);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    directory.join(path)
+                };
+                resolved.to_str().map(str::to_owned)
+            });
+        Self {
+            name: name.to_owned(),
+            path_key: path.to_lowercase().replace('/', "\\"),
+            path,
+            group,
+            enabled: launch_allowed,
+            icon,
+            use_count: raw.use_count.max(0),
+            launch_allowed,
+            labels,
+        }
+    }
+
+    /// Return an existing local file, folder or trusted WPF shortcut path.
+    /// The preview never interprets commands, URLs or scripts as launch targets.
+    /// Call on explicit activation only: loading and searching never probe target paths.
+    pub fn launch_path(&self) -> Option<&Path> {
+        if !self.enabled || !self.launch_allowed {
+            return None;
+        }
+        let target = safe_target(&self.path)?;
+        let path = Path::new(&self.path);
+        let metadata = fs::metadata(path).ok()?;
+        if metadata.is_dir() || (target == Target::FileOrDirectory && metadata.is_file()) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Target {
+    DirectoryOnly,
+    FileOrDirectory,
+}
+
+// Accept only drive-qualified Windows paths. Do not interpret a shell string as a path.
+fn safe_target(text: &str) -> Option<Target> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+        || text.trim() != text
+        || text[2..]
+            .chars()
+            .any(|ch| ch.is_control() || "\"<>|?*:%".contains(ch))
+    {
+        return None;
+    }
+
+    let tail = text[3..].trim_end_matches(['\\', '/']);
+    if tail.is_empty() {
+        return Some(Target::DirectoryOnly);
+    }
+    let mut last = "";
+    for part in tail.split(['\\', '/']) {
+        let base = part.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+        let device = matches!(base.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+            || ["com", "lpt"].into_iter().any(|prefix| {
+                base.strip_prefix(prefix).is_some_and(|number| {
+                    matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+                })
+            });
+        if part.is_empty() || part.ends_with(['.', ' ']) || device {
+            return None;
+        }
+        last = part;
+    }
+
+    let folded = last.to_ascii_lowercase();
+    // Interpreters and launch proxies are outside the preview's launch scope.
+    if matches!(folded.as_str(),
+        "cmd.exe" | "powershell.exe" | "powershell_ise.exe" | "pwsh.exe" |
+        "wscript.exe" | "cscript.exe" | "mshta.exe" | "rundll32.exe" |
+        "regsvr32.exe" | "msiexec.exe")
+    {
+        return None;
+    }
+    let Some((_, extension)) = folded.rsplit_once('.') else {
+        return Some(Target::DirectoryOnly);
+    };
+    match extension {
+        // Trusted WPF workspaces commonly contain .lnk files; open them only
+        // on explicit activation. Do not allow Internet shortcuts or scripts.
+        "exe" | "lnk" | "txt" | "log" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" |
+        "docx" | "xlsx" | "pptx" | "csv" | "mp3" | "wav" | "mp4" | "mkv" => Some(Target::FileOrDirectory),
+        "url" | "website" | "appref-ms" | "desktop" | "cmd" | "bat" | "com" |
+        "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "hta" | "msi" => None,
+        _ => Some(Target::DirectoryOnly),
+    }
+}
+
+#[derive(Deserialize)]
+struct WpfConfig {
+    groups: Vec<WpfGroup>,
+}
+
+#[derive(Deserialize)]
+struct WpfGroup {
+    name: Option<String>,
+    items: Vec<WpfItem>,
+    #[serde(rename = "sortmode")]
+    sort_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct WpfItem {
+    name: Option<String>,
+    path: Option<String>,
+    icon: Option<String>,
+    aliases: Option<String>,
+    kind: Option<String>,
+    command: Option<String>,
+    #[serde(rename = "isenabled")]
+    enabled: bool,
+    #[serde(rename = "usecount")]
+    use_count: i64,
+}
+
+impl Default for WpfItem {
+    fn default() -> Self {
+        Self {
+            name: None,
+            path: None,
+            icon: None,
+            aliases: None,
+            kind: None,
+            command: None,
+            enabled: true,
+            use_count: 0,
+        }
+    }
+}
+
+fn json_value(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
+// System.Text.Json loads these properties case-insensitively. Do the same on
+// objects used by this projection, without inspecting unrelated settings.
+fn fold_keys(value: &mut Value) {
+    if let Some(map) = value.as_object_mut() {
+        *map = std::mem::take(map)
+            .into_iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value))
+            .collect();
+    }
+}
+
+fn decode(bytes: &[u8]) -> serde_json::Result<WpfConfig> {
+    let mut value = json_value(bytes)?;
+    fold_keys(&mut value);
+    if let Some(groups) = value.get_mut("groups").and_then(Value::as_array_mut) {
+        for group in groups {
+            fold_keys(group);
+            if let Some(items) = group.get_mut("items").and_then(Value::as_array_mut) {
+                items.iter_mut().for_each(fold_keys);
+            }
+        }
+    }
+    serde_json::from_value(value)
+}
+
+fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn default_source(appdata: &Path) -> (PathBuf, Option<&'static str>) {
+    let default = appdata.join("FlickD");
+    let fallback = default.join("config.json");
+    match read_optional(&default.join("config-location.json")) {
+        Ok(None) => (fallback, None),
+        Ok(Some(bytes)) => {
+            let custom = json_value(&bytes).ok().and_then(|mut value| {
+                fold_keys(&mut value);
+                let directory = PathBuf::from(value.get("configdirectory")?.as_str()?);
+                (directory.is_absolute() && directory.is_dir()).then_some(directory)
+            });
+            match custom {
+                Some(directory) => (directory.join("config.json"), None),
+                None => (fallback, Some("自定义配置位置无效，已尝试默认目录")),
+            }
+        }
+        Err(_) => (fallback, Some("无法读取自定义配置位置，已尝试默认目录")),
+    }
+}
+
+impl Workspace {
+    /// Load an explicit JSON file or directory, or resolve the default WPF locator.
+    /// This does not migrate, initialize, or otherwise change any configuration.
+    pub fn load(path: Option<&Path>) -> Result<Self, String> {
+        let (source, warning) = match path {
+            Some(path) => {
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    env::current_dir().map_err(|error| format!("无法确定配置目录：{error}"))?.join(path)
+                };
+                (if path.is_dir() { path.join("config.json") } else { path }, None)
+            }
+            None => {
+                let appdata = env::var_os("APPDATA").map(PathBuf::from).filter(|path| path.is_absolute())
+                    .ok_or("APPDATA 不可用，无法定位 FlickD WPF 配置")?;
+                default_source(&appdata)
+            }
+        };
+        Self::read_source(&source, warning)
+    }
+
+    fn read_source(source: &Path, warning: Option<&str>) -> Result<Self, String> {
+        let diagnostic = |message: &str| match warning {
+            Some(warning) => format!("{warning}；{message}（{}）", source.display()),
+            None => format!("{message}（{}）", source.display()),
+        };
+        let bytes = fs::read(source)
+            .map_err(|error| diagnostic(&format!("读取 WPF 配置失败：{error}")))?;
+        let config = decode(&bytes)
+            .map_err(|error| diagnostic(&format!("WPF 配置 JSON 无效：{error}")))?;
+        let directory = source.parent().unwrap_or_else(|| Path::new(""));
+        let mut groups = Vec::with_capacity(config.groups.len());
+        let mut items = Vec::new();
+        for (index, mut group) in config.groups.into_iter().enumerate() {
+            groups.push(
+                group
+                    .name
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "未命名分组".into()),
+            );
+            if group.sort_mode.as_deref() == Some("frequency") {
+                group.items.sort_by_key(|item| Reverse(item.use_count));
+            }
+            items.extend(
+                group.items.into_iter().map(|item| Item::new(item, index, directory)),
+            );
+        }
+        let notice = match warning {
+            Some(warning) => format!("WPF 配置 · 只读 · {warning}"),
+            None => "WPF 配置 · 只读".into(),
+        };
+        Ok(Self {
+            groups,
+            items,
+            notice,
+        })
+    }
+
+    pub fn demo(count: usize) -> Self {
+        let system = env::var("SystemRoot").ok().filter(|text| safe_target(text).is_some())
+            .unwrap_or_else(|| r"C:\Windows".into());
+        let system_drive = &system[..3];
+        let system = system.trim_end_matches(['\\', '/']);
+        let entries = DEMO.iter().cycle().take(count);
+        let items = entries.enumerate().map(|(i, &(name, group, target, aliases))| {
+            let path = if i >= DEMO.len() {
+                String::new()
+            } else if target == "@drive" {
+                system_drive.to_owned()
+            } else if target.is_empty() {
+                String::new()
+            } else if target == "@windows" {
+                system.to_owned()
+            } else {
+                format!(r"{system}\{target}")
+            };
+            let name = if i < DEMO.len() { name.to_owned() } else {
+                format!("{name} · 演示 {:03}", i / DEMO.len() + 1)
+            };
+            // Check only these built-in targets; no user paths or directory scans.
+            let enabled = cfg!(windows) && !path.is_empty() && Path::new(&path).exists();
+            let item = WpfItem {
+                name: Some(name),
+                enabled,
+                path: Some(path),
+                aliases: Some(aliases.into()),
+                ..WpfItem::default()
+            };
+            Item::new(item, group, Path::new(""))
+        }).collect();
+        Self {
+            groups: ["日常应用", "系统工具", "文件与目录", "辅助功能", "创作", "开发与办公"]
+                .into_iter().map(str::to_owned).collect(),
+            items,
+            notice: "演示工作区 · 示例不写入配置".into(),
+        }
+    }
+
+    /// Empty queries show the selected group (or all items) in display order.
+    /// Named searches always span the workspace and use frequency to break score ties.
+    pub fn search(&self, group: Option<usize>, query: &str) -> Vec<usize> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| group.is_none_or(|group| item.group == group))
+                .map(|(index, _)| index)
+                .collect();
+        }
+        let query = query.to_lowercase();
+        let query_initials = if query.is_ascii() { initials(&query) } else { String::new() };
+        let path_query = query.replace('/', "\\");
+        let mut matches = Vec::new();
+        for (index, item) in self.items.iter().enumerate() {
+            let rank = item
+                .labels
+                .iter()
+                .map(|label| label.score(&query, &query_initials))
+                .max()
+                .unwrap_or_default();
+            let rank = rank.max(u8::from(item.path_key.contains(&path_query)));
+            if rank > 0 {
+                matches.push((Reverse(rank), Reverse(item.use_count), index));
+            }
+        }
+        matches.sort_unstable();
+        matches.into_iter().map(|(_, _, index)| index).collect()
+    }
+}
+
+const DEMO: &[(&str, usize, &str, &str)] = &[
+    ("记事本", 0, r"System32\notepad.exe", "Notepad,文本编辑"),
+    ("计算器", 0, r"System32\calc.exe", "Calculator,calc"),
+    ("画图", 0, r"System32\mspaint.exe", "Paint,绘图"),
+    ("资源管理器", 0, "explorer.exe", "Explorer,文件管理"),
+    ("截图工具", 0, r"System32\SnippingTool.exe", "Snipping Tool,屏幕截图"),
+    ("任务管理器", 1, r"System32\Taskmgr.exe", "Task Manager,进程"),
+    ("系统信息", 1, r"System32\msinfo32.exe", "System Information"),
+    ("控制面板", 1, r"System32\control.exe", "Control Panel"),
+    ("资源监视器", 1, r"System32\resmon.exe", "Resource Monitor"),
+    ("磁盘清理", 1, r"System32\cleanmgr.exe", "Disk Cleanup"),
+    ("系统盘", 2, "@drive", "系统驱动器,Windows Drive"),
+    ("Windows 文件夹", 2, "@windows", "系统目录"),
+    ("System32 文件夹", 2, "System32", "系统组件"),
+    ("放大镜", 3, r"System32\Magnify.exe", "Magnifier,缩放"),
+    ("屏幕键盘", 3, r"System32\osk.exe", "On-Screen Keyboard"),
+    ("字符映射表", 3, r"System32\charmap.exe", "Character Map"),
+    ("Figma", 4, "", "界面设计,原型"),
+    ("剪映专业版", 4, "", "视频剪辑,CapCut"),
+    ("Audacity", 4, "", "音频编辑,录音"),
+    ("Visual Studio Code", 5, "", "VS Code,编辑器,代码"),
+    ("Microsoft Excel", 5, "", "电子表格,工作簿"),
+    ("Typora", 5, "", "Markdown,写作"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            // Keep all synthetic WPF configurations inside the test target.
+            let temp = env::current_exe().unwrap().parent().unwrap().join("fixtures");
+            fs::create_dir_all(&temp).unwrap();
+            loop {
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let root = temp.join(format!("flickd-preview-{}-{sequence}", std::process::id()));
+                match fs::create_dir(&root) {
+                    Ok(()) => return Self(root),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("无法创建测试目录：{error}"),
+                }
+            }
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+            let file = self.0.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, bytes).unwrap();
+            file
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn projects_wpf_config_read_only_from_custom_location() {
+        let fixture = Fixture::new();
+        let contents = "\u{feff}".to_owned() + r#"{
+            "configVersion": 1,
+            "Groups": [
+                {"Name": "工具", "SortMode": "frequency", "Items": [
+                    {"Name": "计算器", "Path": "C:\\Windows\\System32\\calc.exe", "Aliases": "Calculator、运算", "UseCount": 1},
+                    {"name": "计算器", "path": "C:\\Windows\\notepad.exe", "aliases": "Calc", "useCount": 8, "icon": "icons/note.png"}
+                ]},
+                {"name": "其它", "items": [
+                    {"name": "算术", "aliases": "计算器；计算", "path": "C:\\Windows\\System32", "useCount": 999},
+                    {"name": "禁用工具", "path": "C:\\Windows\\notepad.exe", "isEnabled": false},
+                    {"name": "命令", "kind": "command", "command": "echo example", "path": "C:\\Windows\\notepad.exe"}
+                ]}
+            ],
+            "settings": {"theme": "dark"}, "extra": {"untouched": true}
+        }"#;
+        let source = fixture.write("custom/config.json", contents.as_bytes());
+        let location = serde_json::to_vec(&serde_json::json!({"ConfigDirectory": source.parent().unwrap()})).unwrap();
+        let locator = fixture.write("FlickD/config-location.json", &location);
+        let (resolved, warning) = default_source(&fixture.0);
+        assert_eq!(resolved, source);
+        assert!(warning.is_none());
+        let workspace = Workspace::read_source(&resolved, warning).unwrap();
+        assert_eq!(workspace.groups, ["工具", "其它"]);
+        assert_eq!(workspace.search(Some(0), " \t"), [0, 1]);
+        assert_eq!(workspace.search(Some(1), "计算器"), [0, 1, 2]);
+        assert_eq!(workspace.search(Some(1), "JSQ"), [2, 0, 1]);
+        assert_eq!(workspace.search(Some(0), "C:/Windows/System32"), [2, 1]);
+        assert_eq!(workspace.search(None, "calculator"), [1]);
+        assert!(workspace.items[0].enabled);
+        assert!(!workspace.items[3].enabled);
+        assert!(workspace.items[3].launch_path().is_none());
+        assert!(!workspace.items[4].enabled);
+        assert!(workspace.items[4].launch_path().is_none());
+        assert_eq!(workspace.items[0].icon.as_deref().map(Path::new), Some(source.parent().unwrap().join("icons/note.png").as_path()));
+        assert_eq!(Workspace::load(Some(source.parent().unwrap())).unwrap().items.len(), 5);
+        assert_eq!(Workspace::load(Some(&source)).unwrap().items.len(), 5);
+        assert_eq!(fs::read(source).unwrap(), contents.as_bytes());
+        assert_eq!(fs::read(locator).unwrap(), location);
+        assert!(!fixture.0.join("FlickD/config.json").exists());
+    }
+
+    #[test]
+    fn default_and_invalid_locator_do_not_modify_sources() {
+        let fixture = Fixture::new();
+        let source = fixture.write("FlickD/config.json", br#"{"groups":[]}"#);
+        assert_eq!(default_source(&fixture.0), (source.clone(), None));
+        let locator = fixture.write("FlickD/config-location.json", b"not-json");
+        let (resolved, warning) = default_source(&fixture.0);
+        assert_eq!(resolved, source);
+        let workspace = Workspace::read_source(&resolved, warning).unwrap();
+        assert!(workspace.notice.contains("自定义配置位置无效"));
+        assert!(workspace.items.is_empty());
+        assert_eq!(fs::read(locator).unwrap(), b"not-json");
+
+        let corrupt = fixture.write("broken.json", br#"{"groups":[{}]}"#);
+        assert!(Workspace::load(Some(&corrupt)).is_err());
+        assert_eq!(fs::read(corrupt).unwrap(), br#"{"groups":[{}]}"#);
+    }
+
+    #[test]
+    fn rejects_commands_and_ambiguous_windows_targets() {
+        for bad in [
+            "", "notepad.exe", "C:notepad.exe", r"\Windows\notepad.exe",
+            r"\\host\share\file.exe", r"\\?\C:\Windows\notepad.exe", "https://example.test",
+            r#""C:\Windows\notepad.exe""#, r"C:\Windows\notepad.exe:stream",
+            r"C:\Windows\..\notepad.exe", r"C:\Windows\NUL.exe", r"C:\Windows\cmd.exe",
+            r"C:\Windows\powershell.exe", r"C:\Tools\backup.cmd", r"C:\Tools\backup.url",
+            r"C:\Tools\backup.exe ", r"C:\Tools\file.txt | example",
+        ] {
+            assert!(safe_target(bad).is_none(), "incorrectly accepted {bad}");
+        }
+        assert!(safe_target(r"C:\Program Files\Example\sample.exe") == Some(Target::FileOrDirectory));
+        assert!(safe_target(r"C:\Tools\Editor.lnk") == Some(Target::FileOrDirectory));
+        assert!(safe_target(r"C:\Example.app") == Some(Target::DirectoryOnly));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn returns_trusted_shortcut_path_only_when_it_exists_and_is_enabled() {
+        let fixture = Fixture::new();
+        let shortcut = fixture.write("shortcuts/编辑器.lnk", b"fixture only, never executed");
+        let raw = WpfItem {
+            name: Some("编辑器.LNK".into()),
+            path: Some(shortcut.to_str().unwrap().to_owned()),
+            ..WpfItem::default()
+        };
+        let mut item = Item::new(raw, 0, &fixture.0);
+        assert_eq!(item.name, "编辑器");
+        assert_eq!(item.launch_path(), Some(shortcut.as_path()));
+        item.enabled = false;
+        assert!(item.launch_path().is_none());
+        item.enabled = true;
+        fs::remove_file(shortcut).unwrap();
+        assert!(item.launch_path().is_none());
+    }
+
+    #[test]
+    fn searches_a_thousand_items_with_consistent_group_indices() {
+        let workspace = Workspace::demo(1_000);
+        assert_eq!(workspace.groups.len(), 6);
+        assert_eq!(workspace.items.len(), 1_000);
+        assert_eq!(workspace.search(None, "").len(), 1_000);
+        assert_eq!(workspace.search(Some(0), "")[..5], [0, 1, 2, 3, 4]);
+        assert_eq!(workspace.search(Some(5), "计算器")[0], 1);
+        assert_eq!(workspace.search(Some(2), "JSQ")[0], 1);
+        assert_eq!(workspace.search(None, "Notepad")[0], 0);
+        assert!(workspace.search(None, "㐀不存在的内容").is_empty());
+        assert!(workspace.items[DEMO.len()..].iter().all(|item| {
+            !item.enabled && item.launch_path().is_none()
+        }));
+        #[cfg(windows)]
+        for index in [0, 3, 10, 11, 12] {
+            assert!(workspace.items[index].launch_path().is_some(), "{:?}", workspace.items[index]);
+        }
+    }
+}
