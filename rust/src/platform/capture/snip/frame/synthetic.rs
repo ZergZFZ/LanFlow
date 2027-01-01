@@ -4,6 +4,10 @@ use super::*;
 use super::super::{Command, Monitor, Targets, Entry, text, toolbar};
 use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
+mod marks_pixels;
+mod right_click;
+mod strokes;
+
 const W: i32 = 960;
 const H: i32 = 500;
 const LEN: usize = (W * H * 4) as usize;
@@ -25,11 +29,9 @@ fn dib() -> (Surface, *mut u8) {
 }
 
 fn overlay() -> Overlay {
-    let desktop = Rect::new(-W,-120,W,H);
     let work = Rect::new(0,0,W,H);
     let window = Rect::new(78,58,804,300);
     let (original,bits) = dib();
-    let (shaded,_) = dib();
     let dc = original.dc;
     let fill = |r:Rect, c| unsafe {
         SetDCBrushColor(dc,c);
@@ -54,14 +56,24 @@ fn overlay() -> Overlay {
         fill(Rect::new(208,y,605,25),0xf8f6f3);
         fill(Rect::new(208,y,w,25),if y==210 {0xaeab39} else {0xddd29c});
     }
+    overlay_from_original(original,bits)
+}
+
+fn overlay_from_original(original: Surface, bits: *mut u8) -> Overlay {
+    let desktop = Rect::new(-W,-120,W,H);
+    let work = Rect::new(0,0,W,H);
+    let window = Rect::new(78,58,804,300);
+    let (shaded,_) = dib();
     unsafe {
         PatBlt(shaded.dc,0,0,W,H,BLACKNESS);
         let blend = BLENDFUNCTION { BlendOp:0,BlendFlags:0,SourceConstantAlpha:140,AlphaFormat:0 };
-        assert_ne!(AlphaBlend(shaded.dc,0,0,W,H,dc,0,0,W,H,blend),0);
+        assert_ne!(AlphaBlend(shaded.dc,0,0,W,H,original.dc,0,0,W,H,blend),0);
         assert_ne!(GdiFlush(),0);
     }
-    let frame = Frame { desktop,original,shaded,back:dib().0,bits,len:LEN,font:ptr::null_mut(),font_dpi:0 };
-    Overlay::new(frame,Monitor { work,dpi:96 },(160,120),Targets::synthetic(desktop,window))
+    let frame = Frame { desktop,original,shaded,back:dib().0,bits,len:LEN,
+        font:ptr::null_mut(),lens_font:ptr::null_mut(),font_dpi:0 };
+    let monitor = Monitor { work,dpi:96 };
+    Overlay::new(frame,monitor,(160,120),Targets::synthetic(desktop,window,&[(work,monitor)]))
 }
 
 fn event(o:&mut Overlay, apply:impl FnOnce(&mut Overlay)) {
@@ -112,6 +124,72 @@ fn button(o:&Overlay,command:Command) -> Point {
 }
 
 #[test]
+fn keyboard_nudge_crosses_displays_without_rescaling_existing_marks() {
+    let mut o = overlay(); // Virtual desktop has a negative native origin.
+    assert_eq!((o.frame.desktop.x,o.frame.desktop.y),(-W,-120));
+    let left = Monitor { work: Rect::new(0,0,610,470), dpi:96 };
+    let right = Monitor { work: Rect::new(610,40,350,440), dpi:144 };
+    o.targets = Targets::synthetic(o.frame.desktop, o.snap.unwrap(), &[
+        (Rect::new(0,0,610,H),left), (Rect::new(610,10,350,H-10),right),
+    ]);
+    o.monitor = left;
+    o.selection.rect = Some(Rect::new(556,80,100,220));
+    o.snap = None;
+    o.at = (560,140); // Keep the pointer on the first screen throughout the nudge.
+    o.rebuild_bar();
+    assert!(left.work.fits(o.bar.as_ref().unwrap().bounds()));
+    key(&mut o,VK_T);
+    key(&mut o,VK_OEM_4);
+    key(&mut o,VK_OEM_4);
+    let anchor = (621,125);
+    event(&mut o,|o| o.pointer(WM_LBUTTONDOWN,anchor,false));
+    assert_eq!(o.text_at.take(),Some(anchor));
+    o.finish_text(true,anchor,o.physical_style(),"AB".into());
+    let id = o.selected_text.unwrap();
+    let original = o.focused_text().unwrap();
+    let common = Rect::new(620,123,35,30);
+    let pixels = overlay().frame.crop(common,Action::Copy,&o.marks).unwrap().image;
+    let unmarked = overlay();
+    assert!(pixels != unmarked.frame.crop(common,Action::Copy,&unmarked.marks).unwrap().image);
+    assert_eq!(original.1.width,1);
+    let shift_right = |o:&mut Overlay| event(o,|o| o.key(VK_RIGHT,false,true,false));
+    event(&mut o,|o| o.pointer(WM_MOUSEMOVE,(560,140),false));
+
+    key(&mut o,VK_RIGHT);
+    assert_eq!(o.selection.ready().unwrap().x,557);
+    assert_eq!(o.monitor.work,left.work);
+    shift_right(&mut o);
+    assert_eq!(o.selection.ready().unwrap().x,567);
+    assert_eq!((o.monitor.work,o.monitor.dpi),(right.work,144));
+    assert!(right.work.fits(o.bar.as_ref().unwrap().bounds()));
+    assert!(left.work.contains(o.at));
+    key(&mut o,VK_LEFT);
+    assert_eq!(o.monitor.work,right.work);
+    for _ in 0..5 { shift_right(&mut o); }
+    assert_eq!(o.selection.ready(),Some(Rect::new(616,80,100,220)));
+    assert_eq!(o.physical_style().width,2); // A new mark now uses 150%.
+    assert_eq!(o.marks.text_info(id),Some(original));
+    let after = overlay().frame.crop(common,Action::Copy,&o.marks).unwrap();
+    assert_same(&pixels,&after.image);
+
+    key(&mut o,VK_V);
+    event(&mut o,|o| o.pointer(WM_LBUTTONDOWN,anchor,false));
+    assert_eq!(o.selected_text,Some(id));
+    let displayed = |o:&Overlay| o.bar.as_ref().unwrap().readout_size(&toolbar::Appearance {
+        tool: o.tool, preset: o.style, focused_text: o.focused_text().map(|(_, style)| style),
+    });
+    assert_eq!(displayed(&o),17);
+    let color = button(&o,Command::Color(toolbar::COLORS[3]));
+    drag(&mut o,color,color);
+    assert_eq!(displayed(&o),17);
+    let width = button(&o,Command::Width(3));
+    event(&mut o,|o| o.pointer(WM_LBUTTONDOWN,width,false));
+    assert_eq!(displayed(&o),29);
+    key(&mut o,VK_ESCAPE);
+    assert_eq!(displayed(&o),17);
+}
+
+#[test]
 fn text_is_reselectable_and_scrubbing_commits_once() {
     let mut o = overlay();
     let target = dib();
@@ -150,6 +228,35 @@ fn text_is_reselectable_and_scrubbing_commits_once() {
     assert_eq!(o.marks.text_value(id).unwrap(),"已复核");
     key(&mut o,VK_DELETE);
     assert!(o.marks.text_info(id).is_none());
+}
+
+#[test]
+fn pressed_palette_and_dragging_thumb_restore_cleanly_on_cancel() {
+    use image::GenericImageView;
+    let mut o = overlay();
+    let target = dib();
+    drag(&mut o, (160,120), (160,120));
+    key(&mut o, VK_A);
+    let original = o.style;
+    let swatch = button(&o, Command::Color(toolbar::COLORS[2]));
+    let width = button(&o, Command::Width(10));
+    event(&mut o, |o| o.pointer(WM_MOUSEMOVE, swatch, false));
+    let hover = render(&mut o, &target);
+    event(&mut o, |o| o.pointer(WM_LBUTTONDOWN, swatch, false));
+    let pressed = render(&mut o, &target);
+    assert_ne!(hover.view(swatch.0 as u32, swatch.1 as u32, 28, 32).to_image(),
+        pressed.view(swatch.0 as u32, swatch.1 as u32, 28, 32).to_image());
+    event(&mut o, |o| o.pointer(WM_LBUTTONUP, width, false));
+    assert_eq!(o.style.color, original.color);
+    let before = render(&mut o, &target);
+    event(&mut o, |o| o.pointer(WM_LBUTTONDOWN, width, false));
+    assert_eq!(o.style.width, 10);
+    let dragging = render(&mut o, &target);
+    if let Some(path) = std::env::var_os("FLICKD_SLIDER_PREVIEW") { dragging.save(path).unwrap(); }
+    key(&mut o, VK_ESCAPE);
+    assert_eq!(o.style.width, original.width);
+    assert_same(&before, &render(&mut o, &target));
+    assert_ne!(before, dragging);
 }
 
 #[test]
@@ -205,6 +312,7 @@ fn overlay_and_export_match_without_controls() {
     let target = dib();
     assert_eq!(o.frame.color_at((275,222)),0xaeab39);
     let initial = render(&mut o,&target);
+    if let Some(path) = std::env::var_os("FLICKD_SELECTION_PREVIEW") { initial.save(path).unwrap(); }
     let window = o.snap.unwrap();
     event(&mut o,|o| o.pointer(WM_LBUTTONDOWN,(160,120),false));
     assert_eq!(o.region(),Some(window));
@@ -249,6 +357,40 @@ fn overlay_and_export_match_without_controls() {
     assert_eq!(shot.image.get_pixel(0,0).0,[96,145,155,255]);
     assert_same(&image::imageops::crop_imm(&preview,79,59,802,298).to_image(),
         &image::imageops::crop_imm(&shot.image,1,1,802,298).to_image());
+}
+
+#[test]
+fn loupe_center_matches_the_sample_at_fractional_and_integer_scales() {
+    let mut o = overlay();
+    let target = dib();
+    for dpi in [96, 120, 144, 168, 192, 240, 288, 384] {
+        o.monitor.dpi = dpi;
+        event(&mut o, |o| o.pointer(WM_MOUSEMOVE, (275,222), false));
+        o.damage.add(o.monitor.work);
+        let preview = render(&mut o, &target);
+        let r = lens::bounds(o.monitor, o.at);
+        let center = (r.x + r.w / 2, r.y + (r.h - o.monitor.px(44) + o.monitor.px(4)) / 2);
+        assert_eq!(preview.get_pixel(center.0 as u32, center.1 as u32).0, [57,171,174,255]);
+    }
+}
+
+#[test]
+fn save_button_and_ctrl_s_produce_the_same_unobstructed_crop() {
+    for shortcut in [true, false] {
+        let mut o = overlay();
+        drag(&mut o, (160,120), (160,120));
+        if shortcut {
+            event(&mut o, |o| o.key(VK_S, true, false, false));
+        } else {
+            let save = button(&o, Command::Output(Action::Save));
+            drag(&mut o, save, save);
+        }
+        let (rect, action) = o.confirmed.unwrap();
+        assert_eq!(action, Action::Save);
+        let image = o.frame.crop(rect, action, &o.marks).unwrap().image;
+        assert_eq!(image.dimensions(), (804,300));
+        assert_eq!(image.get_pixel(275-78,222-58).0, [57,171,174,255]);
+    }
 }
 
 #[test]

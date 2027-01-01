@@ -1,1 +1,24 @@
-1 ICON "../native/FlickD.Desktop/Assets/FlickD.ico"
+1 ICON "flickd-application.ico"
+
+1 VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "FlickD\0"
+            VALUE "FileVersion", "3.0.0.0\0"
+            VALUE "OriginalFilename", "FlickD.exe\0"
+            VALUE "ProductName", "FlickD\0"
+            VALUE "ProductVersion", FLICKD_PRODUCT_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

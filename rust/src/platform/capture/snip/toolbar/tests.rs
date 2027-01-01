@@ -29,8 +29,13 @@ fn anchor_is_right_aligned_below_then_above_then_inside() {
         let basic = Toolbar::new(m, s, Tool::Select);
         let expanded = Toolbar::new(m, s, Tool::Pen);
         assert_eq!(key(&basic, pen), key(&expanded, pen));
-        assert_eq!(basic.panel.h, m.px(40));
-        assert_eq!(expanded.panel.h, m.px(72));
+        assert_eq!(basic.panel, expanded.panel);
+        assert_eq!(basic.panel.h, m.px(32) + 2 * m.px(6));
+        assert!(basic.properties.is_none());
+        let properties = expanded.properties.as_ref().unwrap();
+        assert_eq!(properties.panel.h, basic.panel.h);
+        assert_eq!(properties.panel.x, expanded.panel.x);
+        assert!(!properties.panel.overlaps(expanded.panel));
     }
 }
 
@@ -52,7 +57,11 @@ fn cross_monitor_wrapping_preserves_every_hit_target() {
             }
             for (index, b) in bar.buttons.iter().enumerate() {
                 let r = b.rect;
-                assert!(bar.panel.fits(r));
+                let surface = match b.command {
+                    Command::Color(_) | Command::Width(_) => bar.properties.as_ref().unwrap().panel,
+                    _ => bar.panel,
+                };
+                assert!(surface.fits(r));
                 assert!(bar.contains(center(r)));
                 assert_eq!(bar.hit(center(r)), Some(b.command));
                 assert_eq!(bar.hit((r.x, r.y)), Some(b.command));
@@ -124,6 +133,91 @@ fn text_readout_uses_physical_em_not_the_collapsed_toolbar_scale() {
         let bar = Toolbar::new(Monitor { work, dpi }, work, Tool::Text);
         assert_eq!(bar.display_size(Tool::Text, width), em);
         assert!(bar.hint(Tool::Text, Command::Width(width)).starts_with(&format!("字号 {em} px")));
-        assert_eq!(bar.display_size(Tool::Pen, width), width);
+        assert_eq!(bar.display_size(Tool::Pen, width), (em - 14) / 3);
     }
+}
+
+#[test]
+fn selected_text_readout_uses_document_pixels_not_the_nearest_preset() {
+    let work = Rect::new(0,0,240,160);
+    let bar = Toolbar::new(Monitor { work,dpi:144 },work,Tool::Text);
+    let preset = Style { color:COLORS[0], width:1 };
+    let mut text = Appearance { tool:Tool::Text, preset, focused_text:Some(preset) };
+    assert_eq!(bar.readout_size(&text),17);
+    text.focused_text = None;
+    assert_eq!(bar.readout_size(&text),20);
+}
+
+#[test]
+fn output_labels_and_style_changes_preserve_main_targets() {
+    let m = Monitor { work: Rect::new(0, 0, 1280, 800), dpi: 96 };
+    // Enough room for the main controls below, but not an expanded palette.
+    // The *first* click must choose the same side as the second.
+    let selection = Rect::new(300, 400, 812, 300);
+    let bar = Toolbar::new(m, selection, Tool::Select);
+    assert_eq!((bar.panel.w, bar.panel.h), (790, 44));
+    assert_eq!(bar.panel.bottom(), selection.y - 8);
+    for (action, width) in [(Action::Ocr, 78), (Action::Copy, 84)] {
+        let cmd = Command::Output(action);
+        let r = key(&bar, cmd);
+        assert_eq!(r.w, width);
+        assert_eq!(bar.hit((r.right() - 1, r.y + 16)), Some(cmd));
+    }
+    for tool in [Tool::Arrow, Tool::Text, Tool::Mosaic, Tool::Eraser] {
+        let b = Toolbar::new(m, selection, tool);
+        for k in &bar.buttons {
+            assert_eq!(key(&b, k.command), k.rect);
+        }
+        let p = b.properties.as_ref().unwrap();
+        assert_eq!(p.panel.bottom(), b.panel.y);
+        assert!(b.contains(center(p.title)) && b.contains(center(p.label)));
+        assert_eq!(b.hit(center(p.title)), None);
+        assert!(!b.contains((p.panel.right(), p.panel.y + 16)));
+        assert!(!m.badge(selection, Some(b.bounds())).overlaps(b.bounds()));
+    }
+}
+
+#[test]
+fn compact_properties_stay_on_screen_and_never_steal_pointer_events() {
+    for dpi in [96, 120, 144, 168, 192, 384] {
+        for width in [240, 320, 410, 420, 550, 591, 789, 790, 1366, 2560] {
+            let work = Rect::new(-width, -120, width, 768);
+            let m = Monitor { work, dpi };
+            let main = Toolbar::new(m, work, Tool::Select);
+            for tool in [Tool::Pen, Tool::Mosaic] {
+                let bar = Toolbar::new(m, work, tool);
+                assert_eq!(bar.panel, main.panel);
+                let p = bar.properties.as_ref().unwrap();
+                assert!(work.fits(bar.bounds()) && bar.bounds().fits(p.panel));
+                assert!(p.panel.fits(p.label) && p.panel.fits(p.title));
+                assert!(!p.panel.overlaps(bar.panel) && !p.panel.overlaps(bar.tip));
+                for b in &bar.buttons {
+                    assert!(!b.rect.overlaps(p.label) && !b.rect.overlaps(p.title));
+                    assert_eq!(bar.hit(center(b.rect)), Some(b.command));
+                }
+                let last = key(&bar, Command::Width(STEPS));
+                assert!(last.right() + readout(bar.cell) <= p.panel.right());
+            }
+        }
+    }
+}
+
+#[test]
+fn tool_specific_readout_and_disabled_commands_match_the_current_document() {
+    let work = Rect::new(0, 0, 1280, 720);
+    let bar = Toolbar::new(Monitor { work, dpi: 144 }, work, Tool::Mosaic);
+    assert!(bar.hint(Tool::Mosaic, Command::Width(4)).starts_with("粒度 16 px"));
+    assert!(bar.hint(Tool::Eraser, Command::Width(1)).starts_with("半径 4 px"));
+    assert!(bar.hint(Tool::Highlight, Command::Width(4)).starts_with("粗细 24 px"));
+    let mut marks = Marks::default();
+    assert!(!enabled(Command::Clear, &marks));
+    assert!(!enabled(Command::Undo, &marks));
+    marks.begin(Tool::Rectangle, Style { color: COLORS[0], width: 2 }, (2, 2));
+    marks.update((20, 20), false);
+    marks.finish();
+    assert!(enabled(Command::Clear, &marks));
+    marks.clear();
+    assert!(enabled(Command::Undo, &marks) && !enabled(Command::Clear, &marks));
+    marks.undo();
+    assert!(enabled(Command::Redo, &marks) && enabled(Command::Clear, &marks));
 }

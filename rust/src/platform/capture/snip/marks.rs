@@ -35,14 +35,14 @@ enum Kind {
 }
 
 impl Mark {
-    fn update(&mut self, at: Point, shift: bool) {
+    fn reshape(&mut self, at: Point, shift: bool, clip: Option<Rect>) {
         let square = matches!(self.kind, Kind::Rectangle | Kind::Ellipse | Kind::Mosaic);
-        self.end = if shift { constrained(self.start, at, square) } else { at };
+        self.end = if shift { constrained(self.start, at, square, clip) } else { at };
         let width = self.style.width;
         let rect = span(self.start, self.end);
         self.bounds = match &mut self.kind {
             Kind::Ink { path, .. } => {
-                path.push(at, shift);
+                path.constrain(shift.then_some(self.end));
                 if shift { around(rect, width) } else { around(path.bounds, width) }
             }
             Kind::Mosaic if rect.w <= 3 && rect.h <= 3 => {
@@ -69,7 +69,7 @@ impl Mark {
     }
 }
 
-fn cell_size(width: i32) -> i32 {
+pub(super) fn cell_size(width: i32) -> i32 {
     (width * 2 + 4).clamp(8, 64)
 }
 
@@ -156,13 +156,32 @@ impl Marks {
             }
         };
         let mut mark = Mark { style, start: at, end: at, bounds: span(at, at), kind };
-        mark.update(at, false);
+        mark.reshape(at, false, None);
         self.active = Some(Gesture::Draw(mark));
     }
 
     pub fn update(&mut self, at: Point, shift: bool) {
+        self.sample(at, shift, None);
+    }
+
+    pub fn update_in(&mut self, viewport: Rect, at: Point, shift: bool) {
+        self.sample(viewport.clamp_point(at), shift, Some(viewport));
+    }
+
+    pub fn shift_changed(&mut self, viewport: Rect, at: Point, shift: bool) {
+        // A modifier event only changes the displayed geometry. It is neither
+        // a new point of freehand ink nor an eraser sweep.
+        if let Some(Gesture::Draw(mark)) = &mut self.active {
+            mark.reshape(viewport.clamp_point(at), shift, Some(viewport));
+        }
+    }
+
+    fn sample(&mut self, at: Point, shift: bool, clip: Option<Rect>) {
         match &mut self.active {
-            Some(Gesture::Draw(mark)) => mark.update(at, shift),
+            Some(Gesture::Draw(mark)) => {
+                if let Kind::Ink { path, .. } = &mut mark.kind { path.push(at); }
+                mark.reshape(at, shift, clip);
+            }
             Some(Gesture::Erase { at: last, radius, removed, bounds }) => {
                 let sweep = around(span(*last, at), *radius);
                 for i in (0..self.items.len()).rev() {
@@ -293,6 +312,10 @@ impl Marks {
 
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
+    }
+
+    pub fn can_clear(&self) -> bool {
+        !self.items.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {

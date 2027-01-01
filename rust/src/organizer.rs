@@ -1,6 +1,7 @@
-use crate::{editor::Form, launcher::Launcher, panel::Palette};
+use crate::{editor::{Form, keyboard::{ButtonPress, DestinationPicker, Highlight, command_focus, cycle_focus, destination_name}}, launcher::Launcher, panel::Palette, ui::{command, glyph, surfaces::{modal_scope, modal_surface}, CommandState, Tone, CHECK}};
 use flickd_preview::workspace::Edit;
 use gpui::{prelude::*, *};
+use gpui_component::{Sizable, input};
 use std::{collections::HashSet, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9,12 +10,18 @@ enum Dialog {
     Remove,
 }
 
+enum BatchDialog {
+    Move(DestinationPicker),
+    Remove { cancel: FocusHandle, confirm: FocusHandle },
+}
+
 #[derive(Default)]
 pub struct Selection {
     // Only the range anchor is a row position. Edits always take workspace IDs.
     anchor: Option<usize>,
     ids: HashSet<usize>,
-    dialog: Option<(Dialog, FocusHandle)>,
+    dialog: Option<BatchDialog>,
+    press: ButtonPress,
     // Replacing Selection on a filter or snapshot change invalidates live drags,
     // even if a different item has since inherited the same numeric ID.
     scope: Rc<()>,
@@ -71,8 +78,8 @@ impl Render for Preview {
         // GPUI positions the drag view at pointer - offset. Keep the insertion
         // mark visible under the pointer, regardless of where the drag began.
         div().pl(self.offset.x + px(12.)).pt(self.offset.y + px(12.))
-            .child(div().max_w(px(190.)).truncate().px_3().py_2().rounded(px(10.))
-                .bg(c.accent).text_color(c.sheet).text_size(px(13.)).child(self.label.clone()))
+            .child(div().max_w(rems(12.)).truncate().px_3().py_2().rounded_md()
+                .bg(c.accent).text_color(c.sheet).text_sm().child(self.label.clone()))
     }
 }
 
@@ -85,8 +92,43 @@ impl Launcher {
         self.ask_batch(Dialog::Remove,win,cx);
     }
 
+    pub(crate) fn smoke_batch_focus(&self, win: &Window) -> Option<(Option<usize>, bool)> {
+        assert!(self.smoke);
+        let BatchDialog::Move(picker) = self.selection.dialog.as_ref()? else { return None; };
+        Some((picker.row(), picker.list_focused(win)))
+    }
+
     fn can_organize(&self) -> bool {
         self.managing && self.editable() && !self.saving && !self.has_modal()
+    }
+
+    fn organizer_key_reserved(&self, shortcut: &str) -> bool {
+        // Do not shadow this application's configurable global shortcuts. If
+        // another application/IME consumes the chord, GPUI never receives it.
+        [Some(self.prefs.hotkey.as_str()), self.prefs.capture_binding()].into_iter().flatten()
+            .any(|binding| binding.eq_ignore_ascii_case(shortcut))
+    }
+
+    pub(crate) fn organizer_key(&mut self, ev: &KeyDownEvent, win: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = ev.keystroke.modifiers;
+        let select = ev.keystroke.key.eq_ignore_ascii_case("s") && modifiers.number_of_modifiers() == 2
+            && modifiers.control && modifiers.shift;
+        let move_selected = ev.keystroke.key.eq_ignore_ascii_case("m") && modifiers.number_of_modifiers() == 1
+            && modifiers.alt;
+        if !select && !move_selected { return; }
+        if !self.can_organize() || self.launch_busy() || cx.has_active_drag() || !self.query.trim().is_empty()
+            || !self.input.focus_handle(cx).is_focused(win) || self.composing(win, cx)
+            || self.organizer_key_reserved(if select { "Ctrl+Shift+S" } else { "Alt+M" }) { return; }
+        cx.stop_propagation();
+        if ev.is_held { return; }
+        if select {
+            let Some(pos) = self.selected else { return; };
+            self.selection.toggle(&self.rows, pos, false);
+            self.message.clear();
+            cx.notify();
+        } else {
+            self.ask_batch(Dialog::Move, win, cx);
+        }
     }
 
     fn manual_order(&self) -> bool {
@@ -120,11 +162,10 @@ impl Launcher {
         let tile = tile
             .when(checked, |el| el.bg(c.tint).border_color(c.accent))
             .when(!checked && self.selected == Some(pos), |el| el.border_color(c.accent))
-            .child(div().absolute().top(px(6.)).right(px(6.)).size(px(17.)).rounded_full()
-                .border_1().border_color(if checked { c.accent } else { c.line }).bg(c.field)
+            .child(div().absolute().top_2().right_2().size_4().rounded_full()
+                .border_1().border_color(if checked { c.accent } else { c.soft }).bg(c.field)
                 .when(checked, |mark| mark.flex().items_center().justify_center()
-                    .bg(c.accent).text_color(c.sheet).font_family("Segoe MDL2 Assets")
-                    .text_size(px(10.)).child("\u{e73e}")));
+                    .bg(c.accent).text_color(c.sheet).child(glyph(CHECK, 12.))));
         if !self.can_organize() { return tile; }
 
         let count = if checked { self.selection.ids.len() } else { 1 };
@@ -178,7 +219,8 @@ impl Launcher {
     }
 
     fn move_to_group(&mut self, mut ids: Vec<usize>, group: usize, win: &mut Window, cx: &mut Context<Self>) {
-        ids.retain(|&id| self.data.items[id].group != group);
+        if group >= self.data.groups.len() { return; }
+        ids.retain(|&id| self.data.items.get(id).is_some_and(|item| item.group != group));
         if !ids.is_empty() {
             self.save_edit(Edit::BatchMove { ids, group }, win, cx);
         }
@@ -191,38 +233,40 @@ impl Launcher {
         let clear = active && count > 0;
         let edit = active && count == 1;
         let transfer = clear && self.data.groups.len() > 1;
-        let danger = rgb(if self.dark { 0xffa5ad } else { 0xb33247 });
-        div().flex_none().w_full().h(px(42.)).flex().items_center().gap(px(4.))
-            .border_t_1().border_color(c.line).text_size(px(12.))
+        let button = |id: &'static str, label: &'static str, enabled: bool, tone| {
+            command(id, label, tone, c, cx).small().compact().inactive(!enabled)
+        };
+        div().flex_none().mx_3().h_11().flex().items_center().gap_1()
+            .border_t_1().border_color(c.line).text_xs()
             .child(div().pl_1().flex_1().min_w_0().truncate().text_color(c.soft)
                 .child(format!("已选 {count} 项")))
-            .child(button("select-all", "全选", all, c).when(all, |el| el
+            .child(button("select-all", "全选", all, Tone::Ghost).when(all, |el| el
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.can_organize() { return; }
                     this.selection.ids.extend(&this.rows);
                     this.selection.anchor = Some(0);
                     cx.notify();
                 }))))
-            .child(button("clear-selection", "清空", clear, c).when(clear, |el| el
+            .child(button("clear-selection", "清空", clear, Tone::Ghost).when(clear, |el| el
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !this.can_organize() { return; }
                     this.selection = Selection::default();
                     this.selected = None;
                     cx.notify();
                 }))))
-            .child(button("edit-selected", "编辑", edit, c).when(edit, |el| el
+            .child(button("edit-selected", "编辑…", edit, Tone::Ghost).when(edit, |el| el
                 .on_click(cx.listener(|this, _, win, cx| {
                     if !this.can_organize() || this.selection.ids.len() != 1 { return; }
                     if let Some(&id) = this.selection.ids.iter().next() {
                         this.open_editor(Form::EditItem(id), win, cx);
                     }
                 }))))
-            .child(button("move-selected", "移至…", transfer, c).when(transfer, |el| el
+            .child(button("move-selected", "移至…", transfer, Tone::Ghost).when(transfer, |el| el
                 .on_click(cx.listener(|this, _, win, cx| this.ask_batch(Dialog::Move, win, cx)))))
-            .child(button("remove-selected", "移除", clear, c).text_color(danger).when(clear, |el| el
+            .child(button("remove-selected", "移除…", clear, Tone::QuietDanger).when(clear, |el| el
                 .on_click(cx.listener(|this, _, win, cx| this.ask_batch(Dialog::Remove, win, cx)))))
             .when(active && self.manual_order() && self.rows.len() > 1, |el| {
-                let end = div().id("drop-at-end").flex_none().rounded(px(9.)).py_1().px_2()
+                let end = div().id("drop-at-end").flex_none().rounded_md().py_1().px_2()
                     .bg(c.hover).text_color(c.soft).child("拖至末尾");
                 el.child(self.reorder_target(end, None, c, cx))
             }).into_any_element()
@@ -230,9 +274,22 @@ impl Launcher {
 
     fn ask_batch(&mut self, dialog: Dialog, win: &mut Window, cx: &mut Context<Self>) {
         if !self.can_organize() || self.selection.ids.is_empty() { return; }
-        let focus = cx.focus_handle();
-        focus.focus(win);
-        self.selection.dialog = Some((dialog, focus));
+        self.selection.press.clear();
+        self.selection.dialog = Some(match dialog {
+            Dialog::Move if self.data.groups.len() > 1 => {
+                let mut groups = self.selection.ids.iter().map(|&id| self.data.items[id].group);
+                let common = groups.next().filter(|&first| groups.all(|group| group == first));
+                let picker = DestinationPicker::new(self.data.groups.len(), None, common, cx);
+                picker.focus_initial(win);
+                BatchDialog::Move(picker)
+            }
+            Dialog::Move => return,
+            Dialog::Remove => {
+                let cancel = cx.focus_handle();
+                cancel.focus(win);
+                BatchDialog::Remove { cancel, confirm: cx.focus_handle() }
+            }
+        });
         cx.notify();
     }
 
@@ -242,67 +299,122 @@ impl Launcher {
 
     pub fn dismiss_organizer(&mut self, cx: &mut Context<Self>) {
         self.selection.dialog = None;
+        self.selection.press.clear();
         cx.notify();
     }
 
-    pub fn organize_overlay(&self, c: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Some((kind, focus)) = &self.selection.dialog else { return div().into_any_element() };
-        let count = self.selection.ids.len();
-        let removing = *kind == Dialog::Remove;
-        let title = if removing { format!("移除 {count} 个项目？") } else { format!("将 {count} 个项目移至…") };
-        let cancel = button("batch-cancel", "取消", true, c)
-            .on_click(cx.listener(|this, _, win, cx| {
-                this.dismiss_organizer(cx);
-                this.focus(win, cx);
-            }));
-        let mut card = div().w(px(350.)).p_5().flex().flex_col().gap_3().bg(c.sheet)
-            .rounded(px(18.)).border_1().border_color(c.line).text_size(px(13.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child(title));
-        if removing {
-            let danger = rgb(if self.dark { 0xffa5ad } else { 0xb33247 });
-            card = card.child(div().text_color(c.soft).child("只从工作区移除，不会删除原文件。"))
-                .child(div().flex().justify_end().gap_2().child(cancel)
-                    .child(div().id("batch-confirm").h(px(30.)).px_3().flex().items_center().rounded(px(9.))
-                        .cursor_pointer().bg(danger).text_color(c.sheet).child("确认移除")
-                        .hover(|s| s.opacity(0.88))
-                        .on_click(cx.listener(|this, _, win, cx| {
-                            let ids = this.selection.ordered(&this.rows);
-                            this.dismiss_organizer(cx);
-                            this.focus(win, cx);
-                            if this.can_organize() && !ids.is_empty() {
-                                this.save_edit(Edit::BatchRemove(ids), win, cx);
-                            }
-                        }))));
-        } else {
-            let mut groups = self.selection.ids.iter().map(|&id| self.data.items[id].group);
-            let common = groups.next().filter(|&first| groups.all(|g| g == first));
-            let list = div().id("batch-destinations").overflow_y_scroll().max_h(px(220.))
-                .children(self.data.groups.iter().enumerate().map(|(group, title)| {
-                    let same = common == Some(group);
-                    div().id(("batch-group", group)).h(px(36.)).flex().items_center().gap_2()
-                        .px_3().rounded(px(9.)).child(div().min_w_0().flex_1().truncate().child(title.clone()))
-                        .when(same, |el| el.text_color(c.soft).child("当前分组"))
-                        .when(!same, |el| el.cursor_pointer().hover(move |s| s.bg(c.tint))
-                            .on_click(cx.listener(move |this, _, win, cx| {
-                                let ids = this.selection.ordered(&this.rows);
-                                this.dismiss_organizer(cx);
-                                this.focus(win, cx);
-                                if this.can_organize() { this.move_to_group(ids, group, win, cx); }
-                            })))
-                }));
-            card = card.child(list).child(div().flex().justify_end().child(cancel));
+    fn cancel_batch(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || !self.organizer_modal() { return; }
+        self.dismiss_organizer(cx);
+        self.focus(win, cx);
+    }
+
+    fn move_batch_to(&mut self, group: usize, win: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || !self.editable() { return; }
+        let Some(BatchDialog::Move(picker)) = &self.selection.dialog else { return; };
+        if !picker.enabled(group) || group >= self.data.groups.len() { return; }
+        let ids = self.selection.ordered(&self.rows);
+        self.cancel_batch(win, cx);
+        if self.can_organize() { self.move_to_group(ids, group, win, cx); }
+    }
+
+    fn confirm_batch_remove(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || !self.editable() || !matches!(self.selection.dialog, Some(BatchDialog::Remove { .. })) { return; }
+        let ids = self.selection.ordered(&self.rows);
+        self.cancel_batch(win, cx);
+        if self.can_organize() && !ids.is_empty() { self.save_edit(Edit::BatchRemove(ids), win, cx); }
+    }
+
+    fn batch_tab(&mut self, reverse: bool, win: &mut Window, _cx: &Context<Self>) {
+        self.selection.press.clear();
+        if self.saving { return; }
+        match &self.selection.dialog {
+            Some(BatchDialog::Move(picker)) if self.editable() => picker.tab(win),
+            Some(BatchDialog::Remove { cancel, confirm }) if self.editable() => {
+                let stops = [((), cancel.clone()), ((), confirm.clone())];
+                if let Some((_, handle)) = cycle_focus(&stops, reverse, win) { handle.focus(win); }
+            }
+            _ => {}
         }
-        div().absolute().top_0().left_0().size_full().occlude().bg(rgba(0x090e205e))
-            .track_focus(focus).key_context("Input").flex().items_center().justify_center()
+    }
+
+    fn batch_highlight(&mut self, to: Highlight, win: &Window, cx: &mut Context<Self>) {
+        if !self.saving && self.editable() && let Some(BatchDialog::Move(picker)) = &mut self.selection.dialog
+            && picker.move_highlight(to, win) {
+            self.selection.press.clear();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn batch_key_down(&mut self, ev: &KeyDownEvent, win: &mut Window, cx: &mut Context<Self>) {
+        let focus = match &self.selection.dialog {
+            Some(BatchDialog::Move(picker)) => picker.focused_control(win),
+            Some(BatchDialog::Remove { cancel, .. }) if cancel.is_focused(win) => Some(cancel.clone()),
+            Some(BatchDialog::Remove { confirm, .. }) if self.editable() && confirm.is_focused(win) => Some(confirm.clone()),
+            _ => None,
+        };
+        if self.selection.press.press(ev, focus) { cx.stop_propagation(); }
+    }
+
+    pub(crate) fn batch_key_up(&mut self, ev: &KeyUpEvent, win: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection.press.release(ev, win) || self.saving { return; }
+        match &self.selection.dialog {
+            Some(BatchDialog::Move(picker)) if picker.back_focused(win) => self.cancel_batch(win, cx),
+            Some(BatchDialog::Move(picker)) if picker.list_focused(win) => {
+                if let Some(row) = picker.row() { self.move_batch_to(row, win, cx); }
+            }
+            Some(BatchDialog::Remove { cancel, .. }) if cancel.is_focused(win) => self.cancel_batch(win, cx),
+            Some(BatchDialog::Remove { confirm, .. }) if confirm.is_focused(win) => self.confirm_batch_remove(win, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn organize_overlay(&self, c: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = &self.selection.dialog else { return div().into_any_element() };
+        let count = self.selection.ids.len();
+        let removing = matches!(dialog, BatchDialog::Remove { .. });
+        let title = if removing { format!("移除 {count} 个项目？") } else { format!("将 {count} 个项目移至…") };
+        let cancel = command("batch-cancel", "取消", Tone::Outline, c, cx).min_w_20()
+            .on_click(cx.listener(|this, _, win, cx| this.cancel_batch(win, cx)));
+        let card = modal_surface(c).w(rems(23.)).max_w_full().max_h_full().p_6().flex().flex_col().gap_4().text_sm()
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_lg().child(title));
+        let card = match dialog {
+            BatchDialog::Remove { cancel: focus, confirm } => {
+                let enabled = !self.saving && self.editable();
+                let confirm_button = command("batch-confirm", "移除", Tone::Danger, c, cx).min_w_20().inactive(!enabled)
+                    .on_click(cx.listener(|this, _, win, cx| this.confirm_batch_remove(win, cx)));
+                card.child(div().text_color(c.soft).child("只从工作区移除，不会删除原文件。"))
+                    .child(div().flex_none().flex().justify_end().gap_2()
+                        .child(command_focus(focus, true, cancel, c))
+                        .child(command_focus(confirm, enabled, confirm_button, c)))
+            }
+            BatchDialog::Move(picker) => {
+                let list = picker.list("batch-destinations", c)
+                    .children(self.data.groups.iter().enumerate().map(|(group, title)| {
+                        let enabled = picker.enabled(group);
+                        picker.row_style(group, c).child(destination_name(title.clone()))
+                            .when(!enabled, |el| el.bg(c.tint).text_color(c.accent).child(div().flex_none().text_xs().child("当前分组")))
+                            .when(enabled, |el| el.on_mouse_down(MouseButton::Left, |_, win, _| win.prevent_default())
+                                .on_click(cx.listener(move |this, _, win, cx| this.move_batch_to(group, win, cx))))
+                    }));
+                card.child(list).child(div().flex_none().flex().justify_end().child(picker.back_button(cancel, c)))
+            }
+        };
+        modal_scope().p_2()
+            .key_context("Input").flex().items_center().justify_center()
+            .on_action(cx.listener(|this, _: &input::IndentInline, win, cx| this.batch_tab(false, win, cx)))
+            .on_action(cx.listener(|this, _: &input::OutdentInline, win, cx| this.batch_tab(true, win, cx)))
+            .on_action(cx.listener(|this, _: &input::MoveUp, win, cx| this.batch_highlight(Highlight::Previous, win, cx)))
+            .on_action(cx.listener(|this, _: &input::MoveDown, win, cx| this.batch_highlight(Highlight::Next, win, cx)))
+            .on_action(cx.listener(|this, _: &input::MoveHome, win, cx| this.batch_highlight(Highlight::First, win, cx)))
+            .on_action(cx.listener(|this, _: &input::MoveEnd, win, cx| this.batch_highlight(Highlight::Last, win, cx)))
+            .on_key_down(cx.listener(Self::batch_key_down))
+            .on_key_up(cx.listener(Self::batch_key_up))
             .child(card).into_any_element()
     }
-}
-
-fn button(id: &'static str, text: &'static str, enabled: bool, c: Palette) -> Stateful<Div> {
-    div().id(id).flex_none().h(px(30.)).px(px(7.)).rounded(px(9.)).flex().items_center()
-        .justify_center().text_color(c.accent).child(text)
-        .when(enabled, |el| el.cursor_pointer().hover(move |s| s.bg(c.tint)))
-        .when(!enabled, |el| el.opacity(0.42))
 }
 
 #[cfg(test)]

@@ -104,10 +104,16 @@ fn verify(kind: u32, bytes: u32, data: &[u16], expected: &[u16]) -> Result<(), S
 
 /// Reports our exact Run registration, not Task Manager or group policy overrides.
 pub fn startup_enabled() -> bool {
-    let Ok(Some(key)) = RunKey::open(None) else {
-        return false;
-    };
-    current_command().and_then(|cmd| key.matches(&cmd)).unwrap_or(false)
+    startup_status().unwrap_or(false)
+}
+
+/// Read the exact Run registration; an unreadable or conflicting entry is not absent.
+pub fn startup_status() -> Result<bool, String> {
+    let cmd = current_command()?;
+    match RunKey::open(None)? {
+        Some(key) => key.matches(&cmd),
+        None => Ok(false),
+    }
 }
 
 /// Only call in response to an explicit user preference change.

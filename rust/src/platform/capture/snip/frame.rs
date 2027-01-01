@@ -57,6 +57,7 @@ pub(super) struct Frame {
     shaded: Surface,
     back: Surface,
     font: HFONT,
+    lens_font: HFONT,
     font_dpi: i32,
     bits: *const u8,
     len: usize,
@@ -115,7 +116,7 @@ impl Frame {
         }
         let back = Surface::new(screen, unsafe { CreateCompatibleBitmap(screen, w, h) })?;
         Ok(Self { desktop, original, shaded, back, bits: bits.cast(), len,
-            font: ptr::null_mut(), font_dpi: 0 })
+            font: ptr::null_mut(), lens_font: ptr::null_mut(), font_dpi: 0 })
     }
 
     pub fn color_at(&self, at:Point) -> u32 {
@@ -149,6 +150,7 @@ impl Frame {
 impl Drop for Frame {
     fn drop(&mut self) {
         if !self.font.is_null() { unsafe { DeleteObject(self.font); } }
+        if !self.lens_font.is_null() { unsafe { DeleteObject(self.lens_font); } }
     }
 }
 
@@ -177,9 +179,7 @@ impl Rect {
     }
 }
 
-// COLORREF uses 0x00BBGGRR.
-const PANEL: u32 = 0x30251e;
-const ACCENT: u32 = 0xf0c32a;
+use super::toolbar::{ACCENT, PANEL, raster::Raster};
 const WHITE: u32 = 0xffffff;
 
 fn label(dc: HDC, rect: Rect, text: &str, color: u32) {
@@ -202,9 +202,11 @@ impl Overlay {
         let desktop = Rect::new(0,0,self.frame.desktop.w,self.frame.desktop.h);
         if self.frame.font_dpi != self.monitor.dpi {
             unsafe {
-                if !self.frame.font.is_null() { DeleteObject(self.frame.font); }
-                self.frame.font = CreateFontW(-self.monitor.px(14),0,0,0,500,0,0,0,DEFAULT_CHARSET as u32,
-                    0,0,0,0,w!("Microsoft YaHei UI"));
+                for (font, dip) in [(&mut self.frame.font, 14), (&mut self.frame.lens_font, 12)] {
+                    if !font.is_null() { DeleteObject(*font); }
+                    *font = CreateFontW(-self.monitor.px(dip),0,0,0,500,0,0,0,DEFAULT_CHARSET as u32,
+                        0,0,0,0,w!("Microsoft YaHei UI"));
+                }
             }
             self.frame.font_dpi = self.monitor.dpi;
         }
@@ -276,23 +278,29 @@ impl Overlay {
             }
             if self.tool == Tool::Select && self.selection.ready().is_some() {
                 let n = self.monitor.px(4);
-                unsafe {
-                    SelectObject(dc,GetStockObject(DC_PEN));
-                    SelectObject(dc,GetStockObject(DC_BRUSH));
-                    SetDCPenColor(dc,ACCENT);
-                    SetDCBrushColor(dc,WHITE);
-                    for (x,y) in selection::handles(s) { Ellipse(dc,x-n,y-n,x+n+1,y+n+1); }
+                let side = 2 * n + 1;
+                let mut raster = Raster::new(dc);
+                for (x, y) in selection::handles(s) {
+                    let r = Rect::new(x - n, y - n, side, side);
+                    raster.paint(r, |tile| tile.rounded(r, side as f32 * 0.5, WHITE, ACCENT));
                 }
+                if !raster.finish() { return false; }
             }
             if area.overlaps(badge) { label(dc, badge, &format!("{} × {} px", s.w, s.h), PANEL); }
         } else {
             label(dc, self.monitor.hint(), "拖动框选 · 单击选窗口 · Esc 退出", PANEL);
         }
         if self.loupe_visible() && lens::bounds(self.monitor,self.at).overlaps(area) {
-            lens::paint(dc,self.frame.original.dc,self.frame.desktop,self.monitor,self.at,self.frame.color_at(self.at));
+            if !self.frame.lens_font.is_null() { unsafe { SelectObject(dc, self.frame.lens_font); } }
+            if !lens::paint(dc,self.frame.original.dc,self.frame.desktop,self.monitor,self.at,self.frame.color_at(self.at)) {
+                return false;
+            }
         }
         if let Some(bar) = &self.bar && bar.bounds().overlaps(area) {
-            bar.paint(dc,self.tool,self.style,self.hover,self.marks.can_undo(),self.marks.can_redo());
+            let appearance = super::toolbar::Appearance {
+                tool: self.tool, preset: self.style, focused_text: self.focused_text().map(|(_, style)| style),
+            };
+            return bar.paint(dc,appearance,self.hover,self.pressed,&self.marks);
         }
         true
     }

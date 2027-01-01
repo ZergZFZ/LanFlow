@@ -254,12 +254,97 @@ mod tests {
             assert_eq!(state.visible.len(), MAX_PENDING);
             assert!(state.previous.len() <= MAX_PENDING);
         }
-        for _ in 0..MAX_READY {
+        for _ in 0..MAX_READY - WORKERS {
             let job = state.take_job().unwrap();
             state.finish_job((job.id, None));
         }
+        let in_flight: Vec<_> = (0..WORKERS).map(|_| state.take_job().unwrap().id).collect();
+        assert_eq!(state.ready.len() + state.running.len(), MAX_READY);
+        assert!(!state.visible.is_empty());
+        assert!(state.take_job().is_none());
+        for id in in_flight.into_iter().rev() {
+            state.finish_job((id, None));
+        }
+        assert_eq!(state.ready.len(), MAX_READY);
         assert!(state.take_job().is_none());
         assert!(state.take_result(now).is_some());
         assert!(state.take_job().is_some());
+    }
+
+    #[test]
+    fn revisited_viewport_keeps_inflight_jobs_and_resubmits_abandoned_jobs() {
+        let (mut state, now) = (State::default(), Instant::now());
+        assert!(request_at(&mut state, 1, now));
+        assert!(request_at(&mut state, 2, now));
+        assert_eq!(state.take_job().unwrap().id, 1);
+
+        state.begin_frame();
+        assert!(request_at(&mut state, 3, now));
+        assert_eq!(state.take_job().unwrap().id, 3);
+
+        state.begin_frame();
+        // ID 1 is still hot. ID 2 was neither started nor visible in the
+        // intervening frame, so revisiting it must create a new job.
+        assert!(!state.request(1, || panic!("in-flight job was duplicated"), now));
+        assert!(state.previous.is_empty());
+        assert!(request_at(&mut state, 2, now));
+        assert_eq!(state.take_job().unwrap().id, 2);
+        assert!(state.take_job().is_none());
+    }
+
+    #[test]
+    fn out_of_order_completions_keep_their_tokens_and_failed_loads_do_not_block_others() {
+        let (mut state, now) = (State::default(), Instant::now());
+        let (old, new, failed) = (100, 101, 102);
+        assert!(request_at(&mut state, old, now));
+        assert_eq!(state.take_job().unwrap().id, old);
+
+        state.begin_frame();
+        assert!(state.request(
+            new,
+            || Job {
+                id: new,
+                path: PathBuf::from(r"X:\synthetic\new.exe"),
+                custom: Some(PathBuf::from(r"X:\synthetic\new.png")),
+                size: 128,
+            },
+            now,
+        ));
+        let job = state.take_job().unwrap();
+        assert_eq!(job.id, new);
+        assert_eq!(job.path, PathBuf::from(r"X:\synthetic\new.exe"));
+        assert_eq!(job.custom, Some(PathBuf::from(r"X:\synthetic\new.png")));
+        assert_eq!(job.size, 128);
+        assert!(request_at(&mut state, failed, now));
+        assert_eq!(state.take_job().unwrap().id, failed);
+
+        let pixel = |bgra: [u8; 4]| Some(Icon { width: 1, height: 1, bgra: bgra.to_vec() });
+        state.finish_job((failed, None));
+        state.finish_job((new, pixel([0, 0, 255, 255])));
+        state.finish_job((old, pixel([255, 0, 0, 255])));
+        assert!(matches!(state.take_result(now), Some((id, None)) if id == failed));
+        for (expected_id, bgra) in [(new, [0, 0, 255, 255]), (old, [255, 0, 0, 255])] {
+            let (id, image) = state.take_result(now).unwrap();
+            assert_eq!(id, expected_id);
+            assert_eq!(image.unwrap().bgra, bgra);
+        }
+        assert!(state.take_result(now).is_none());
+        assert!(!request_at(&mut state, failed, now + RESULT_COOLDOWN - Duration::from_millis(1)));
+        assert!(request_at(&mut state, failed, now + RESULT_COOLDOWN));
+    }
+
+    #[test]
+    fn recent_completion_tracking_stays_bounded_during_a_burst() {
+        let (mut state, now) = (State::default(), Instant::now());
+        for id in 0..MAX_RECENT * 3 {
+            assert!(request_at(&mut state, id, now));
+            let job = state.take_job().unwrap();
+            state.finish_job((job.id, None));
+            assert!(matches!(state.take_result(now), Some((done, None)) if done == id));
+            assert_eq!(state.recent.len(), (id + 1).min(MAX_RECENT));
+        }
+        assert!(!request_at(&mut state, MAX_RECENT * 2, now));
+        assert!(!request_at(&mut state, MAX_RECENT * 3 - 1, now));
+        assert!(request_at(&mut state, 0, now));
     }
 }

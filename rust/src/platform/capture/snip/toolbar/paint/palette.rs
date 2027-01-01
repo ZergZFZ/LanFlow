@@ -41,17 +41,17 @@ fn arm(x: f32, y: f32, length: f32) -> f32 {
     ((x - t).powi(2) + (y + t).powi(2)).sqrt()
 }
 
-pub(super) fn swatch(dc: HDC, r: Rect, color: u32, active: bool, hot: bool) {
+pub(super) fn swatch(dc: HDC, r: Rect, color: u32, active: bool, hot: bool, down: bool) {
     let s = r.h as f32 / 32.0;
-    let radius = (if hot { 9.5 } else { 8.75 }) * s;
-    let check = if [COLORS[1], COLORS[2], COLORS[4]].contains(&color) { DARK } else { 0xffffff };
+    let radius = 9.0 * s;
+    let check = if color == COLORS[5] { INK } else { DARK };
     raster(dc, r, |x, y| {
         let x = x - r.w as f32 * 0.5;
         let d = (x * x + y * y).sqrt();
         let mut bg = PANEL;
         if active || hot {
-            let edge = if active { INK } else { MUTED };
-            let thickness = (if active { 1.65 } else { 1.0 }) * s;
+            let edge = if down { ACCENT } else if active { INK } else { MUTED };
+            let thickness = (if down { 2.5 } else if active { 2.0 } else { 1.0 }) * s;
             bg = cover(bg, edge, (d - 12.0 * s).abs() - thickness * 0.5);
         }
         // Black needs a keyline to stay visible against the graphite toolbar.
@@ -64,29 +64,30 @@ pub(super) fn swatch(dc: HDC, r: Rect, color: u32, active: bool, hot: bool) {
     });
 }
 
-pub(super) fn slider(dc: HDC, first: Rect, width: i32, hover: Option<Command>) {
+pub(super) fn slider(dc: HDC, first: Rect, width: i32, hover: Option<Command>, dragging: bool) {
     let s = first.h as f32 / 32.0;
     let step = first.w as f32;
     let center = |n: i32| (n as f32 - 0.5) * step;
     let (left, right, thumb) = (center(1), center(STEPS), center(width));
     let hot = match hover { Some(Command::Width(n)) => Some(n), _ => None };
-    let radius = ((if hot.is_some() { 8.0 } else { 7.5 }) * s).min(step * 0.5);
+    let radius = (8.0 * s).min(step * 0.5);
     raster(dc, Rect::new(first.x, first.y, STEPS * first.w, first.h), |x, y| {
         // One tapered stroke with round ends, aligned to the actual hit cells.
         let nearest = x.clamp(left, right);
         let t = (nearest - left) / (right - left);
         let half = (1.0 + t * 3.25) * s;
         let distance = ((x - nearest).powi(2) + y * y).sqrt();
-        let track = if x < thumb { ACCENT } else { 0x897e74 };
+        let track = if x < thumb { ACCENT } else { MUTED };
         let mut ink = cover(PANEL, track, distance - half);
-        if let Some(n) = hot && n != width {
+        if !dragging && let Some(n) = hot && n != width {
             let d = ((x - center(n)).powi(2) + y * y).sqrt();
             ink = cover(ink, INK, d - 4.5 * s);
         }
         let d = ((x - thumb).powi(2) + y * y).sqrt();
         ink = cover(ink, PANEL, d - radius - s);
         ink = cover(ink, INK, d - radius);
-        cover(ink, ACCENT, d - radius * 0.64)
+        let center = if dragging { DARK } else { ACCENT };
+        cover(ink, center, d - radius * if dragging { 0.5 } else { 0.64 })
     });
 }
 

@@ -1,5 +1,6 @@
 # Local Windows preview package, not the WPF release channel.
 #Requires -Version 7.0
+param([ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]{0,31}$')][string]$Suffix)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -11,10 +12,13 @@ try {
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
     $app = $graph.packages | Where-Object name -eq 'flickd-preview'
     $name = "FlickD-$($app.version)-win-x64-preview"
+    if ($Suffix) { $name += "-$Suffix" }
     $output = Join-Path $PSScriptRoot '../artifacts/rust'
     $dir = Join-Path $graph.target_directory ("bundle-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $dir, $output | Out-Null
-    Copy-Item (Join-Path $graph.target_directory 'release/flickd-preview.exe') $dir
+    $exeName = 'flickd-preview.exe'
+    $builtExe = Join-Path $graph.target_directory "release/$exeName"
+    Copy-Item $builtExe $dir
     Copy-Item '../LICENSE', './README.md' $dir
     Copy-Item './WINSHUN-NOTICE.txt' $dir
 
@@ -35,8 +39,31 @@ try {
     $inventory | Set-Content (Join-Path $dir 'THIRD-PARTY.txt') -Encoding utf8
     $zip = Join-Path $output "$name.zip"
     Compress-Archive -Path "$dir/*" -DestinationPath $zip -Force
+
+    # Verify the packed executable without extracting or running it. Keep the
+    # existing ZIP checksum format and publish a separate extracted-EXE checksum.
+    $expectedExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $builtExe).Hash.ToLowerInvariant()
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($required in @($exeName, 'LICENSE', 'README.md', 'WINSHUN-NOTICE.txt', 'THIRD-PARTY.txt')) {
+            if (@($archive.Entries.Where({ $_.FullName -ceq $required })).Count -ne 1) {
+                throw "Expected exactly one $required at the ZIP root"
+            }
+        }
+        $exeStream = $archive.GetEntry($exeName).Open()
+        try {
+            $exeHash = (Get-FileHash -Algorithm SHA256 -InputStream $exeStream).Hash.ToLowerInvariant()
+        } finally {
+            $exeStream.Dispose()
+        }
+        if ($exeHash -ne $expectedExeHash) { throw 'Bundled EXE checksum differs from the release build' }
+    } finally {
+        $archive.Dispose()
+    }
     $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
     "$hash  $name.zip" | Set-Content "$zip.sha256" -Encoding ascii
+    "$exeHash  $exeName" | Set-Content "$zip.exe.sha256" -Encoding ascii
+    Write-Warning 'Do not launch the build-tree EXE as a distribution check. Verify the release source and hashes, then follow the README for normal Windows Explorer extraction and launch if policy allows. This script does not change permissions or determine the launched process integrity.' -WarningAction Continue
     Write-Output "$zip  $hash"
 } finally {
     Pop-Location

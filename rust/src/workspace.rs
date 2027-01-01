@@ -1,15 +1,21 @@
 mod edit;
-pub use edit::Edit;
+pub use edit::{Edit, GroupDisposition};
 
 use pinyin::ToPinyin;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::{self, MapAccess, SeqAccess, Visitor}};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
-    env, fs,
-    io::ErrorKind,
+    collections::HashSet,
+    env, fmt, fs,
+    io::{self, ErrorKind, Read},
     path::{Path, PathBuf},
 };
+
+/// Shared limit for external workspace files and backup payloads.
+pub const MAX_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCATOR_BYTES: usize = 256 * 1024;
+const WORKSPACE_TOO_LARGE: &str = "工作区超过 16 MiB；请保留原件，并用原程序备份或准备较小的工作区副本";
 
 #[derive(Debug)]
 pub struct Workspace {
@@ -43,6 +49,29 @@ struct Label {
     text: String,
     initials: String,
     exact_rank: u8,
+}
+
+struct SearchQuery {
+    text: String,
+    initials: String,
+    path: String,
+    path_only: bool,
+}
+
+impl SearchQuery {
+    fn new(query: &str) -> Option<Self> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let text = query.to_lowercase();
+        let path_only = query.contains(['\\', '/'])
+            || matches!(query.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+        // An explicit path isn't a label: C:\a must not turn into the initials "ca".
+        let initials = if !path_only && text.is_ascii() { initials(&text) } else { String::new() };
+        let path = text.replace('/', "\\");
+        Some(Self { text, initials, path, path_only })
+    }
 }
 
 impl Label {
@@ -84,6 +113,48 @@ fn initials(text: &str) -> String {
 }
 
 impl Item {
+    // Preserve the existing ranking. If several labels tie, describe the first
+    // one (the display name, then the original shortcut name, then aliases).
+    fn best_match(&self, query: &SearchQuery) -> (u8, Option<&Label>) {
+        if query.path_only {
+            return (u8::from(self.path_key.contains(&query.path)), None);
+        }
+        let mut best = (0, None);
+        for label in &self.labels {
+            let score = label.score(&query.text, &query.initials);
+            if score > best.0 {
+                best = (score, Some(label));
+            }
+        }
+        if best.0 == 0 && self.path_key.contains(&query.path) {
+            return (1, None);
+        }
+        best
+    }
+
+    /// Explain just the selected result, without filesystem access or allocating
+    /// descriptions for every row of a large search.
+    pub fn match_reason(&self, query: &str) -> Option<String> {
+        let query = SearchQuery::new(query)?;
+        let (score, label) = self.best_match(&query);
+        let Some(label) = label else {
+            return (score == 1).then(|| "路径匹配".into());
+        };
+        let initials = matches!(score, 2 | 4);
+        if label.exact_rank == 6 {
+            let alias = self.aliases.split([',', '，', '、', ';', '；']).map(str::trim)
+                .find(|s| s.to_lowercase() == label.text).unwrap_or(&label.text);
+            let source = if initials { "别名首字母" } else { "别名" };
+            return Some(format!("{source}：{alias}"));
+        }
+        Some(match score {
+            7 => "名称完全匹配",
+            5 => "名称前缀匹配",
+            4 | 2 => "名称首字母匹配",
+            _ => "名称包含关键词",
+        }.into())
+    }
+
     fn new(raw: WpfItem, group: usize, position: usize, directory: &Path) -> Self {
         let raw_name = raw.name.as_deref().map(str::trim).unwrap_or_default();
         let mut name = raw_name;
@@ -273,43 +344,111 @@ impl Default for WpfItem {
     }
 }
 
-fn json_value(bytes: &[u8]) -> serde_json::Result<Value> {
-    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
-}
+// Value silently takes the last value for identical decoded keys, including key
+// spellings that differ only by a JSON escape. Check before constructing Value
+// so a backup or an edit cannot discard even an opaque extension's data.
+struct UniqueJson;
 
-// System.Text.Json loads these properties case-insensitively. Do the same on
-// objects used by this projection, without inspecting unrelated settings.
-fn fold_keys(value: &mut Value) {
-    if let Some(map) = value.as_object_mut() {
-        *map = std::mem::take(map)
-            .into_iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value))
-            .collect();
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
     }
 }
 
+impl<'de> Visitor<'de> for UniqueJson {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("JSON 数据") }
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> { Ok(self) }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> { Ok(self) }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> { Ok(self) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> { Ok(self) }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> { Ok(self) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> { Ok(self) }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("存在完全重复的 JSON 属性，请从原程序重新备份"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+}
+
+fn json_value(bytes: &[u8]) -> serde_json::Result<Value> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    serde_json::from_slice::<UniqueJson>(bytes)?;
+    serde_json::from_slice(bytes)
+}
+
+// WPF resolves its known fields case-insensitively. Fold only those keys in
+// the projection copy and reject competing spellings. Other keys, and the
+// original document used by edit/export, retain their original spellings.
+fn fold_keys(value: &mut Value, fields: &[&str], context: &str) -> Result<(), String> {
+    let map = value.as_object_mut().ok_or_else(|| format!("{context}必须是 JSON 对象"))?;
+    for (key, value) in std::mem::take(map) {
+        let folded = key.to_ascii_lowercase();
+        let key = if fields.contains(&folded.as_str()) { folded } else { key };
+        if map.contains_key(&key) {
+            return Err(format!("{context}的 {key} 属性有大小写重复，请从原程序重新备份"));
+        }
+        map.insert(key, value);
+    }
+    Ok(())
+}
+
 fn decode(mut value: Value) -> Result<WpfConfig, String> {
-    fold_keys(&mut value);
+    fold_keys(&mut value, &["groups", "settings", "configversion", "schemaversion"], "工作区")?;
+    if value.get("schemaversion").is_some() {
+        return Err("这是导入清单（schemaVersion），不是完整工作区；请选择 Rust 工作区备份或旧版 WPF 完整配置".into());
+    }
+    if let Some(version) = value.get("configversion") {
+        match version.as_u64() {
+            Some(0 | 1) => {}
+            Some(_) => return Err("工作区版本（configVersion）高于当前版本支持的范围；请用兼容版本打开，不要改写原件".into()),
+            None => return Err("工作区版本（configVersion）必须是非负整数；请从原程序重新备份".into()),
+        }
+    }
     let groups = value.get_mut("groups").and_then(Value::as_array_mut).ok_or("缺少 groups 数组")?;
     for group in groups {
-        fold_keys(group);
+        fold_keys(group, &["id", "name", "collapsed", "items", "sortmode"], "分组")?;
         let items = group.get_mut("items").and_then(Value::as_array_mut).ok_or("缺少 items 数组")?;
         for item in items {
-            if !item.is_object() {
-                return Err("项目必须是 JSON 对象".into());
-            }
-            fold_keys(item);
+            fold_keys(item, &["id", "name", "path", "icon", "aliases", "kind", "command",
+                "hotkey", "isenabled", "usecount", "lastusedutc"], "项目")?;
         }
     }
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
-fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn read_optional(path: &Path, limit: usize, too_large: &str) -> io::Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "请选择普通的 JSON 文件"));
     }
+    let oversized = || io::Error::new(ErrorKind::InvalidData, too_large.to_owned());
+    if meta.len() > limit as u64 { return Err(oversized()); }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(oversized()); }
+    Ok(Some(bytes))
+}
+
+fn read_workspace(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_optional(path, MAX_WORKSPACE_BYTES, WORKSPACE_TOO_LARGE)
 }
 
 fn appdata() -> Result<PathBuf, String> {
@@ -317,23 +456,20 @@ fn appdata() -> Result<PathBuf, String> {
         .ok_or_else(|| "APPDATA 不可用，无法定位 FlickD WPF 配置".into())
 }
 
-fn default_source(appdata: &Path) -> (PathBuf, Option<&'static str>) {
-    let default = appdata.join("FlickD");
-    let fallback = default.join("config.json");
-    match read_optional(&default.join("config-location.json")) {
-        Ok(None) => (fallback, None),
-        Ok(Some(bytes)) => {
-            let custom = json_value(&bytes).ok().and_then(|mut value| {
-                fold_keys(&mut value);
-                let directory = PathBuf::from(value.get("configdirectory")?.as_str()?);
-                (directory.is_absolute() && directory.is_dir()).then_some(directory)
-            });
-            match custom {
-                Some(directory) => (directory.join("config.json"), None),
-                None => (fallback, Some("自定义配置位置无效")),
-            }
-        }
-        Err(_) => (fallback, Some("无法读取自定义配置位置")),
+fn custom_source(appdata: &Path) -> Result<Option<PathBuf>, String> {
+    let path = appdata.join("FlickD/config-location.json");
+    let diagnostic = |cause: &dyn fmt::Display| format!(
+        "自定义配置位置无效或不可用（{}）：{cause}；请在 WPF 旧版核对配置目录或还原旧备份", path.display());
+    let Some(bytes) = read_optional(&path, MAX_LOCATOR_BYTES, "位置文件超过 256 KiB")
+        .map_err(|error| diagnostic(&error))? else { return Ok(None) };
+    let mut locator = json_value(&bytes).map_err(|error| diagnostic(&error))?;
+    fold_keys(&mut locator, &["configdirectory"], "配置位置").map_err(|error| diagnostic(&error))?;
+    let directory = locator.get("configdirectory").and_then(Value::as_str).map(PathBuf::from)
+        .filter(|dir| dir.is_absolute()).ok_or_else(|| diagnostic(&"需要绝对目录路径"))?;
+    match directory.metadata() {
+        Ok(meta) if meta.is_dir() => Ok(Some(directory.join("config.json"))),
+        Ok(_) => Err(diagnostic(&format_args!("不是目录：{}", directory.display()))),
+        Err(error) => Err(diagnostic(&format_args!("无法访问目录 {}：{error}", directory.display()))),
     }
 }
 
@@ -342,7 +478,7 @@ impl Workspace {
         Self {
             groups: Vec::new(),
             items: Vec::new(),
-            notice: "Rust 工作区".into(),
+            notice: String::new(),
             frequency_sorted: Vec::new(),
             document: Some(serde_json::json!({"configVersion": 1, "groups": []})),
             source_dir: PathBuf::new(),
@@ -355,17 +491,19 @@ impl Workspace {
     }
 
     fn seed_from(appdata: &Path) -> Result<Self, String> {
-        let (source, warning) = default_source(appdata);
-        if let Some(warning) = warning {
-            return Err(format!("{warning}，无法导入 WPF 配置"));
-        }
-        let Some(bytes) = read_optional(&source)
+        let custom = custom_source(appdata)?;
+        let from_custom = custom.is_some();
+        let source = custom.unwrap_or_else(|| appdata.join("FlickD/config.json"));
+        let Some(bytes) = read_workspace(&source)
             .map_err(|error| format!("读取 WPF 配置失败：{error}（{}）", source.display()))?
         else {
+            if from_custom {
+                return Err(format!("找不到 WPF 自定义配置（{}）；请在旧版确认配置目录或还原旧备份，Rust 未创建空工作区。", source.display()));
+            }
             return Ok(Self::empty());
         };
         let mut data = Self::from_bytes(&bytes, source.parent().unwrap_or(appdata))
-            .map_err(|error| format!("WPF 配置 JSON 无效：{error}（{}）", source.display()))?;
+            .map_err(|error| format!("无法载入 WPF 配置：{error}（{}）", source.display()))?;
         data.notice = "WPF 配置 · 修改将另存为 Rust 工作区".into();
         Ok(data)
     }
@@ -382,9 +520,18 @@ impl Workspace {
                 };
                 (if path.is_dir() { path.join("config.json") } else { path }, None)
             }
-            None => default_source(&appdata()?),
+            None => {
+                let appdata = appdata()?;
+                match custom_source(&appdata) {
+                    Ok(Some(source)) => (source, None),
+                    Ok(None) => (appdata.join("FlickD/config.json"), None),
+                    // Only the explicitly read-only path may offer the default
+                    // document for inspection after an invalid locator.
+                    Err(warning) => (appdata.join("FlickD/config.json"), Some(warning)),
+                }
+            }
         };
-        Self::read_source(&source, warning)
+        Self::read_source(&source, warning.as_deref())
     }
 
     fn read_source(source: &Path, warning: Option<&str>) -> Result<Self, String> {
@@ -392,11 +539,12 @@ impl Workspace {
             Some(warning) => format!("{warning}，已尝试默认目录；{message}（{}）", source.display()),
             None => format!("{message}（{}）", source.display()),
         };
-        let bytes = fs::read(source)
-            .map_err(|error| diagnostic(&format!("读取 WPF 配置失败：{error}")))?;
+        let bytes = read_workspace(source)
+            .map_err(|error| diagnostic(&format!("读取工作区失败：{error}")))?
+            .ok_or_else(|| diagnostic("找不到工作区文件，请核对路径或选择已有备份"))?;
         let directory = source.parent().unwrap_or_else(|| Path::new(""));
         let mut data = Self::from_bytes(&bytes, directory)
-            .map_err(|error| diagnostic(&format!("WPF 配置 JSON 无效：{error}")))?;
+            .map_err(|error| diagnostic(&format!("无法载入工作区：{error}")))?;
         data.notice = match warning {
             Some(warning) => format!("WPF 配置 · 只读 · {warning}，已尝试默认目录"),
             None => "WPF 配置 · 只读".into(),
@@ -405,6 +553,9 @@ impl Workspace {
     }
 
     pub fn from_bytes(bytes: &[u8], source_dir: &Path) -> Result<Self, String> {
+        if bytes.len() > MAX_WORKSPACE_BYTES {
+            return Err(WORKSPACE_TOO_LARGE.into());
+        }
         let document = json_value(bytes).map_err(|error| format!("工作区 JSON 无效：{error}"))?;
         let source_dir = if source_dir.is_absolute() {
             source_dir.to_owned()
@@ -440,7 +591,7 @@ impl Workspace {
             groups,
             items,
             frequency_sorted,
-            notice: "Rust 工作区".into(),
+            notice: String::new(),
             document: Some(document),
             source_dir,
         })
@@ -490,10 +641,10 @@ impl Workspace {
     }
 
     /// Empty queries show the selected group (or all items) in display order.
-    /// Named searches always span the workspace and use frequency to break score ties.
+    /// Nonempty searches span the workspace, preferring enabled items and then
+    /// higher inherited usage within the same match rank.
     pub fn search(&self, group: Option<usize>, query: &str) -> Vec<usize> {
-        let query = query.trim();
-        if query.is_empty() {
+        let Some(query) = SearchQuery::new(query) else {
             return self
                 .items
                 .iter()
@@ -501,25 +652,16 @@ impl Workspace {
                 .filter(|(_, item)| group.is_none_or(|group| item.group == group))
                 .map(|(index, _)| index)
                 .collect();
-        }
-        let query = query.to_lowercase();
-        let query_initials = if query.is_ascii() { initials(&query) } else { String::new() };
-        let path_query = query.replace('/', "\\");
+        };
         let mut matches = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
-            let rank = item
-                .labels
-                .iter()
-                .map(|label| label.score(&query, &query_initials))
-                .max()
-                .unwrap_or_default();
-            let rank = rank.max(u8::from(item.path_key.contains(&path_query)));
+            let (rank, _) = item.best_match(&query);
             if rank > 0 {
-                matches.push((Reverse(rank), Reverse(item.use_count), index));
+                matches.push((Reverse(rank), !item.enabled, Reverse(item.use_count), index));
             }
         }
         matches.sort_unstable();
-        matches.into_iter().map(|(_, _, index)| index).collect()
+        matches.into_iter().map(|(_, _, _, index)| index).collect()
     }
 }
 
@@ -591,6 +733,67 @@ mod tests {
     }
 
     #[test]
+    fn reasons_follow_the_winning_label_without_changing_frequency_or_document_order() {
+        let bytes = r#"{"groups":[{"sortMode":"frequency","items":[
+            {"name":"计算器.lnk","aliases":"算术；CalcPro,计算","useCount":3,"path":"D:/Apps/Calc.lnk"},
+            {"name":"计算器","aliases":"JSQ","useCount":9,"path":"C:/Apps/Backup.exe"}
+        ]},{"items":[{"name":"计算工具","useCount":500}]}]}"#.as_bytes();
+        let data = Workspace::from_bytes(bytes, Path::new(".")).unwrap();
+        // Browse order still follows inherited frequency; export keeps the stored order.
+        assert_eq!(data.search(Some(0), ""), [0, 1]);
+        assert_eq!((data.items[0].use_count, data.items[1].use_count), (9, 3));
+        assert_eq!(exported(&data), json_value(bytes).unwrap());
+        assert_eq!(data.search(Some(1), "计算器"), [0, 1]);
+        assert!(data.items[0].enabled && !data.items[2].enabled);
+        // Exact alias outranks both prefixes. Among the prefixes the enabled item
+        // wins, even though the pathless item has a higher inherited use count.
+        assert_eq!(data.search(None, "计算"), [1, 0, 2]);
+        let item = &data.items[1];
+        for (query, reason) in [
+            ("计算器", "名称完全匹配"), ("计算器.LNK", "名称完全匹配"),
+            ("计算", "别名：计算"), ("  cALcp ", "别名：CalcPro"),
+            ("jsq", "名称首字母匹配"), ("ss", "别名首字母：算术"),
+            ("D:/apps", "路径匹配"), ("算器", "名称包含关键词"),
+        ] {
+            assert!(data.search(None, query).contains(&1));
+            assert_eq!(item.match_reason(query).as_deref(), Some(reason));
+        }
+        assert_eq!(item.match_reason(" "), None);
+        assert_eq!(item.match_reason("不存在"), None);
+    }
+
+    #[test]
+    fn explicit_path_matches_only_the_path_and_explains_the_match() {
+        let data = Workspace::from_bytes(br#"{"groups":[{"items":[
+            {"name":"Calculator","aliases":"C:/Apps","path":"D:/Tools/Calc.exe","useCount":99},
+            {"name":"Project","path":"C:/Apps/Project.exe"},
+            {"name":"Reports","path":"C:/Work/Reports/Notes.txt"}
+        ]}]}"#, Path::new(".")).unwrap();
+        for query in [r"C:\a", "  c:/APPS  ", r"apps\project", "C:/Apps/Project.exe"] {
+            assert_eq!(data.search(None, query), [1], "{query}");
+            assert_eq!(data.items[1].match_reason(query).as_deref(), Some("路径匹配"));
+            assert_eq!(data.items[0].match_reason(query), None, "{query}");
+        }
+        assert_eq!(data.search(None, "C:"), [1, 2]);
+        assert!(data.search(None, r"Z:\nope").is_empty());
+        assert_eq!(data.search(None, "Calculator"), [0]);
+        assert_eq!(data.search(None, "Project"), [1]);
+    }
+
+    #[test]
+    fn enabled_items_win_only_within_the_same_rank() {
+        let data = Workspace::from_bytes(br#"{"groups":[{"items":[
+            {"name":"Editor","path":"C:/Disabled.exe","isEnabled":false,"useCount":900},
+            {"name":"Editor","path":"C:/Enabled.exe","useCount":1},
+            {"name":"Editor","path":"C:/Enabled2.exe","useCount":2},
+            {"name":"Editor Plus","path":"C:/Plus.exe","useCount":1000},
+            {"name":"Editor","path":"https://example.test","useCount":999}
+        ]}]}"#, Path::new(".")).unwrap();
+        assert_eq!(data.search(None, "Editor"), [2, 1, 4, 0, 3]);
+        assert_eq!(data.search(None, ""), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
     fn seeds_only_from_a_readable_source_or_a_missing_file() {
         let fixture = Fixture::new();
         let empty = Workspace::seed_from(&fixture.0).unwrap();
@@ -612,6 +815,72 @@ mod tests {
         assert_eq!(exported(&data), json_value(bytes).unwrap());
         data.edited(Edit::AddGroup("new".into())).unwrap().0.to_bytes().unwrap();
         assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn missing_custom_config_does_not_use_empty_or_default_source() {
+        let fixture = Fixture::new();
+        let fallback = br#"{"groups":[{"name":"Stale","items":[]}]}"#;
+        let default = fixture.write("FlickD/config.json", fallback);
+        let custom = fixture.0.join("custom");
+        fs::create_dir(&custom).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({"ConfigDirectory": &custom})).unwrap();
+        let locator = fixture.write("FlickD/config-location.json", &bytes);
+        let error = Workspace::seed_from(&fixture.0).unwrap_err();
+        assert!(error.contains("找不到 WPF 自定义配置") && error.contains("未创建空工作区"), "{error}");
+        assert!(error.contains(custom.join("config.json").to_str().unwrap()), "{error}");
+        assert_eq!(fs::read(default).unwrap(), fallback);
+        assert_eq!(fs::read(locator).unwrap(), bytes);
+        assert!(!custom.join("config.json").exists());
+    }
+
+    #[test]
+    fn workspace_checks_versions_and_rejects_case_conflicts_only_for_known_fields() {
+        let fixture = Fixture::new();
+        for raw in [
+            r#"{"Groups":[{"Name":"保留","Items":[],"Tag":1,"tag":2}]}"#,
+            r#"{"CONFIGVERSION":0,"Groups":[{"Items":[{"Vendor":{"Flag":true,"flag":false}}]}]}"#,
+            r#"{"configVersion":1,"groups":[],"Feature":1,"feature":2,"settings":{"Case":3,"case":4}}"#,
+        ] {
+            let loaded = Workspace::from_bytes(raw.as_bytes(), &fixture.0).unwrap();
+            assert_eq!(exported(&loaded), json_value(raw.as_bytes()).unwrap());
+        }
+        for (raw, expected) in [
+            (r#"{"ScHeMaVeRsIoN":"1.0","groups":[]}"#, "导入清单"),
+            (r#"{"configVersion":2,"groups":[]}"#, "高于当前版本"),
+            (r#"{"configVersion":-1,"groups":[]}"#, "非负整数"),
+            (r#"{"configVersion":null,"groups":[]}"#, "非负整数"),
+            (r#"{"configVersion":1.0,"groups":[]}"#, "非负整数"),
+            (r#"{"configVersion":"1","groups":[]}"#, "非负整数"),
+            (r#"{"configVersion":1,"ConfigVersion":2,"groups":[]}"#, "大小写重复"),
+            (r#"{"groups":[],"Groups":[]}"#, "大小写重复"),
+            (r#"{"groups":[{"items":[],"Items":[]}]}"#, "大小写重复"),
+            (r#"{"groups":[{"items":[{"path":"C:/A.exe","Path":"C:/B.exe"}]}]}"#, "大小写重复"),
+            (r#"{"groups":[],"\u0067roups":[]}"#, "完全重复"),
+            (r#"{"groups":[],"settings":{"extension":[{"flag":1,"flag":1}]}}"#, "完全重复"),
+        ] {
+            let error = Workspace::from_bytes(raw.as_bytes(), &fixture.0).unwrap_err();
+            assert!(error.contains(expected), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn external_source_reads_are_bounded_and_leave_files_alone() {
+        let fixture = Fixture::new();
+        let default = fixture.write("FlickD/config.json", b"");
+        let size = MAX_WORKSPACE_BYTES as u64 + 1;
+        fs::OpenOptions::new().write(true).open(&default).unwrap().set_len(size).unwrap();
+        for result in [Workspace::seed_from(&fixture.0), Workspace::load(Some(&default))] {
+            let error = result.unwrap_err();
+            assert!(error.contains("超过 16 MiB") && error.contains("请保留原件"), "{error}");
+        }
+        assert_eq!(default.metadata().unwrap().len(), size);
+        let locator = fixture.write("FlickD/config-location.json", b"");
+        let loc_size = MAX_LOCATOR_BYTES as u64 + 1;
+        fs::OpenOptions::new().write(true).open(&locator).unwrap().set_len(loc_size).unwrap();
+        let error = Workspace::seed_from(&fixture.0).unwrap_err();
+        assert!(error.contains("超过 256 KiB") && error.contains("核对配置目录"), "{error}");
+        assert_eq!(locator.metadata().unwrap().len(), loc_size);
     }
 
     #[test]
@@ -754,10 +1023,8 @@ mod tests {
         let source = fixture.write("custom/config.json", contents.as_bytes());
         let location = serde_json::to_vec(&serde_json::json!({"ConfigDirectory": source.parent().unwrap()})).unwrap();
         let locator = fixture.write("FlickD/config-location.json", &location);
-        let (resolved, warning) = default_source(&fixture.0);
-        assert_eq!(resolved, source);
-        assert!(warning.is_none());
-        let workspace = Workspace::read_source(&resolved, warning).unwrap();
+        assert_eq!(custom_source(&fixture.0).unwrap(), Some(source.clone()));
+        let workspace = Workspace::seed_from(&fixture.0).unwrap();
         assert_eq!(workspace.groups, ["工具", "其它"]);
         assert_eq!(workspace.search(Some(0), " \t"), [0, 1]);
         assert_eq!(workspace.search(Some(1), "计算器"), [0, 1, 2]);
@@ -781,14 +1048,17 @@ mod tests {
     fn default_and_invalid_locator_do_not_modify_sources() {
         let fixture = Fixture::new();
         let source = fixture.write("FlickD/config.json", br#"{"groups":[]}"#);
-        assert_eq!(default_source(&fixture.0), (source.clone(), None));
-        let locator = fixture.write("FlickD/config-location.json", b"not-json");
-        let (resolved, warning) = default_source(&fixture.0);
-        assert_eq!(resolved, source);
-        let workspace = Workspace::read_source(&resolved, warning).unwrap();
-        assert!(workspace.notice.contains("自定义配置位置无效"));
-        assert!(workspace.items.is_empty());
-        assert_eq!(fs::read(locator).unwrap(), b"not-json");
+        assert_eq!(custom_source(&fixture.0).unwrap(), None);
+        for raw in ["not-json", r#"{"configDirectory":"C:/A","ConfigDirectory":"C:/B"}"#,
+            r#"{"configDirectory":"C:/A","configDirectory":"C:/B"}"#] {
+            let locator = fixture.write("FlickD/config-location.json", raw.as_bytes());
+            let warning = custom_source(&fixture.0).unwrap_err();
+            let workspace = Workspace::read_source(&source, Some(&warning)).unwrap();
+            assert!(workspace.notice.contains("自定义配置位置无效"));
+            assert!(workspace.items.is_empty());
+            assert!(Workspace::seed_from(&fixture.0).is_err());
+            assert_eq!(fs::read_to_string(locator).unwrap(), raw);
+        }
 
         let corrupt = fixture.write("broken.json", br#"{"groups":[{}]}"#);
         assert!(Workspace::load(Some(&corrupt)).is_err());

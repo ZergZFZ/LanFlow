@@ -1,4 +1,4 @@
-//! Window-only picking adapted from LingCore/WinShun (MIT, see WINSHUN-NOTICE.txt),
+//! Window and screen picking adapted from LingCore/WinShun (MIT, see WINSHUN-NOTICE.txt),
 //! revision 52f9611ef1eba3f502a8642884af3e0b978981a3: WindowSnapshot.cpp,
 //! Geometry.cpp (hitChain) and CaptureSession.cpp (updateHover, wheel).
 
@@ -16,18 +16,24 @@ use windows_sys::Win32::{
     },
 };
 
-use super::selection::{Point, Rect};
+use super::{monitor_info, selection::{Monitor, Point, Rect}};
+
+struct Display {
+    pixels: Rect,
+    ui: Option<Monitor>,
+}
 
 pub(super) struct Targets {
     desktop: Rect, // native virtual desktop; both lists below are client-relative
-    monitors: Vec<Rect>,
+    monitors: Vec<Display>,
     windows: Vec<Rect>, // front to back
 }
 
 impl Targets {
     #[cfg(test)]
-    pub(super) fn synthetic(desktop:Rect, window:Rect) -> Self {
-        Self { desktop, monitors: vec![Rect::new(0,0,desktop.w,desktop.h)], windows: vec![window] }
+    pub(super) fn synthetic(desktop:Rect, window:Rect, displays:&[(Rect, Monitor)]) -> Self {
+        let monitors = displays.iter().map(|&(pixels, ui)| Display { pixels, ui: Some(ui) }).collect();
+        Self { desktop, monitors, windows: vec![window] }
     }
 
     /// Once per explicit snip, on the DPI-aware capture thread before the overlay exists.
@@ -43,7 +49,7 @@ impl Targets {
     }
 
     pub fn pick(&self, at: Point, level: u8) -> Option<Rect> {
-        let monitor = || self.monitors.iter().copied().find(|r| r.contains(at));
+        let monitor = || self.monitors.iter().find(|m| m.pixels.contains(at)).map(|m| m.pixels);
         match level {
             0 => {
                 monitor()?; // reject gaps in non-rectangular display layouts
@@ -53,6 +59,30 @@ impl Targets {
             2 => Some(Rect::new(0, 0, self.desktop.w, self.desktop.h)),
             _ => None,
         }
+    }
+
+    pub(super) fn selection_monitor(&self, selection: Rect, current: Monitor) -> Monitor {
+        let area = |r: Rect| i64::from(r.w) * i64::from(r.h);
+        let mut best = current;
+        let (mut best_area, mut current_area) = (0, 0);
+        for display in &self.monitors {
+            let Some(ui) = display.ui else { continue };
+            let overlap = display.pixels.intersect(selection).map_or(0, area);
+            if ui.work == current.work && ui.dpi == current.dpi {
+                current_area = current_area.max(overlap);
+            }
+            if overlap > best_area {
+                best = ui;
+                best_area = overlap;
+            }
+        }
+        // Near the seam keep the current screen until a challenger has a
+        // clear lead. In a virtual-desktop gap leave the toolbar on its old
+        // screen; switch at once if only other screens contain the selection.
+        if current_area > 0 && (best_area - current_area) * 10 <= area(selection) {
+            return current;
+        }
+        best
     }
 
     fn client_rect(&self, r: RECT) -> Option<Rect> {
@@ -67,19 +97,17 @@ impl Targets {
     fn push_window(&mut self, bounds: RECT) {
         let Some(r) = self.client_rect(bounds) else { return };
         // Keep spanning windows intact but skip ones entirely between displays.
-        if self.monitors.iter().any(|m| {
-            r.x < m.right() && m.x < r.right() && r.y < m.bottom() && m.y < r.bottom()
-        }) {
+        if self.monitors.iter().any(|m| r.overlaps(m.pixels)) {
             self.windows.push(r);
         }
     }
 }
 
-unsafe extern "system" fn add_monitor(_: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
+unsafe extern "system" fn add_monitor(monitor: HMONITOR, _: HDC, rect: *mut RECT, data: LPARAM) -> BOOL {
     // With a null DC and clip region, this is the full monitor, not its work area.
     let targets = unsafe { &mut *(data as *mut Targets) };
-    if let Some(r) = targets.client_rect(unsafe { *rect }) {
-        targets.monitors.push(r);
+    if let Some(pixels) = targets.client_rect(unsafe { *rect }) {
+        targets.monitors.push(Display { pixels, ui: monitor_info(targets.desktop, monitor) });
     }
     1
 }
@@ -156,8 +184,8 @@ mod tests {
             windows: Vec::new(),
         };
         for bounds in [native(-100, -20, 0, 80), native(0, 0, 160, 100)] {
-            let monitor = targets.client_rect(bounds).unwrap();
-            targets.monitors.push(monitor);
+            let pixels = targets.client_rect(bounds).unwrap();
+            targets.monitors.push(Display { pixels, ui: None });
         }
         targets
     }
@@ -185,6 +213,30 @@ mod tests {
         assert_eq!(t.pick((99, 20), 1), Some(Rect::new(0, 0, 100, 100)));
         assert_eq!(t.pick((100, 20), 1), Some(Rect::new(100, 20, 160, 100)));
         assert_eq!(t.pick((260, 20), 1), None);
+    }
+
+    #[test]
+    fn keyboard_monitor_uses_screen_pixels_and_keeps_current_near_seams_or_gaps() {
+        let desktop = Rect::new(-100,-20,260,120);
+        let a = Monitor { work: Rect::new(0,12,100,68), dpi:96 };
+        let b = Monitor { work: Rect::new(100,60,160,60), dpi:144 };
+        let t = Targets::synthetic(desktop,Rect::new(0,0,10,10),&[
+            (Rect::new(0,0,100,100),a), (Rect::new(100,20,160,100),b),
+        ]);
+        for (region, current, expected) in [
+            (Rect::new(95,21,10,2),a,a),  // Exact tie; outside B's work area.
+            (Rect::new(95,21,10,2),b,b),
+            (Rect::new(91,21,20,2),a,a),  // Small B lead; keep A.
+            (Rect::new(92,21,20,2),a,b),
+            (Rect::new(89,21,20,2),b,b),  // Small reverse move cannot flip back.
+            (Rect::new(88,21,20,2),b,a),
+            (Rect::new(104,21,12,2),a,b), // B's taskbar is still on B.
+            (Rect::new(104,1,12,2),a,a),  // No overlap in the upper-right gap.
+            (Rect::new(104,1,12,2),b,b),
+        ] {
+            let actual = t.selection_monitor(region,current);
+            assert_eq!((actual.work,actual.dpi),(expected.work,expected.dpi),"{region:?}");
+        }
     }
 
     #[test]

@@ -6,10 +6,10 @@ use windows_sys::Win32::{
     Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
         SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel},
     System::{Com::CoTaskMemFree, Threading::{GetCurrentProcess, OpenProcessToken}},
-    UI::Shell::{FOLDERID_LocalAppDataLow, SHGetKnownFolderPath},
+    UI::Shell::{FOLDERID_LocalAppDataLow, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 
-fn low_integrity() -> io::Result<bool> {
+fn query_low_integrity() -> io::Result<bool> {
     const MEDIUM: u32 = 0x2000;
     #[repr(C)]
     struct Label {
@@ -36,13 +36,25 @@ fn low_integrity() -> io::Result<bool> {
     }
 }
 
-fn local_low() -> Result<PathBuf,String> {
+pub(super) fn is_low_integrity() -> Result<bool, String> {
+    static INTEGRITY: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    INTEGRITY.get_or_init(|| query_low_integrity()
+        .map_err(|e| format!("无法确定当前进程的完整性级别：{e}"))).clone()
+}
+
+pub(super) fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, String> {
+    // Resolve the configured name without creating or verifying the target.
+    // In particular, a redirected folder might point to a network share.
+    resolve_folder(id, KF_FLAG_DONT_VERIFY as u32)
+}
+
+fn resolve_folder(id: &windows_sys::core::GUID, flags: u32) -> Result<PathBuf, String> {
     unsafe {
         let mut path = ptr::null_mut();
-        let hr = SHGetKnownFolderPath(&FOLDERID_LocalAppDataLow, 0, ptr::null_mut(), &mut path);
+        let hr = SHGetKnownFolderPath(id, flags, ptr::null_mut(), &mut path);
         if hr < 0 || path.is_null() {
             CoTaskMemFree(path.cast());
-            return Err(format!("无法定位 LocalLow 数据目录（{hr:#x}）"));
+            return Err(format!("无法定位 Windows 已知文件夹（{hr:#x}）"));
         }
         let mut len = 0;
         while *path.add(len) != 0 { len += 1; }
@@ -63,11 +75,15 @@ impl Profile {
         PROFILE.get_or_init(|| {
             let roaming = env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute())
                 .ok_or("APPDATA 不可用")?.join("FlickD-Rust");
-            let low = if low_integrity().map_err(|e| format!("无法确定数据目录：{e}"))? {
-                Some(local_low()?.join("FlickD-Rust"))
+            let low = if is_low_integrity()? {
+                Some(resolve_folder(&FOLDERID_LocalAppDataLow, 0)?.join("FlickD-Rust"))
             } else { None };
             Ok(Self { roaming, low })
         }).as_ref().map_err(Clone::clone)
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        self.low.as_deref().unwrap_or(&self.roaming)
     }
 
     pub(super) fn open(&self, document: &'static str) -> Result<(Store,Option<Vec<u8>>),String> {

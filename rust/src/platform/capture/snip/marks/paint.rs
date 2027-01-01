@@ -8,6 +8,10 @@ use windows_sys::{
 use super::geometry::{Ink, cap, disc, native, span};
 use super::{Kind, Mark, Point, Rect, Style, cell_size};
 
+mod coverage;
+mod raster;
+mod stroke;
+
 // Stock objects are never owned. Restore each created object before deleting
 // it, including on failed blits, clipping operations and partial allocations.
 struct Selected(HDC, HGDIOBJ, HGDIOBJ);
@@ -101,9 +105,10 @@ pub(super) fn replay<'a>(dc: HDC, dirty: Rect, layers: impl Iterator<Item = &'a 
         SelectObject(dc, GetStockObject(NULL_PEN));
         SelectObject(dc, GetStockObject(DC_BRUSH));
     }
+    let mut raster = raster::Raster::new(dc);
     for mark in layers {
         if let Some(visible) = clipped(mark.bounds, &clip) {
-            draw(dc, mark, visible);
+            draw(dc, mark, visible, &mut raster);
         }
     }
 }
@@ -114,27 +119,53 @@ fn pen(dc: HDC, style: Style) -> Option<Selected> {
     Selected::new(dc, unsafe { ExtCreatePen(flags, style.width as u32, &brush, 0, ptr::null()) })
 }
 
-fn draw(dc: HDC, m: &Mark, visible: Rect) {
+fn draw(dc: HDC, m: &Mark, visible: Rect, raster: &mut raster::Raster) {
     let (a, b, style) = (m.start, m.end, m.style);
     unsafe { SetDCBrushColor(dc, style.color) };
     match &m.kind {
-        Kind::Rectangle | Kind::Ellipse => {
+        Kind::Rectangle => {
             let Some(_pen) = pen(dc, style) else { return };
             let r = span(a, b);
             unsafe {
                 SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-                if matches!(m.kind, Kind::Rectangle) {
-                    Rectangle(dc, r.x, r.y, r.right(), r.bottom());
-                } else {
-                    Ellipse(dc, r.x, r.y, r.right(), r.bottom());
-                }
+                Rectangle(dc, r.x, r.y, r.right(), r.bottom());
                 SelectObject(dc, GetStockObject(DC_BRUSH));
             }
         }
-        Kind::Line => line(dc, a, b, style),
-        Kind::Arrow => arrow(dc, a, b, style),
+        Kind::Ellipse => {
+            let r = span(a, b);
+            raster.ellipse(r, visible, style.color, Some(style.width), || {
+                let Some(_pen) = pen(dc, style) else { return };
+                unsafe {
+                    SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+                    Ellipse(dc, r.x, r.y, r.right(), r.bottom());
+                    SelectObject(dc, GetStockObject(DC_BRUSH));
+                }
+            });
+        }
+        Kind::Line => raster_stroke(raster, visible, style.color,
+            [stroke::Piece::capsule(a, b, style.width)], || line(dc, a, b, style)),
+        Kind::Arrow => raster_stroke(raster, visible, style.color,
+            arrow_pieces(a, b, style.width), || arrow(dc, a, b, style)),
         Kind::Ink { path, highlight: false } => {
-            ink(dc, path, style);
+            if path.dot() {
+                if style.width == 1 {
+                    // Rectangle's excluded right/bottom edges with NULL_PEN
+                    // can leave a 1×1 box empty. Paint the exact cursor pixel
+                    // for opaque ink; leave the highlight's path unchanged.
+                    let p = path.points()[0];
+                    unsafe { SetPixelV(dc, p.x, p.y, style.color) };
+                } else {
+                    raster.ellipse(ink_dot(path, style), visible, style.color, None, || {
+                        ink(dc, path, style);
+                    });
+                }
+            } else {
+                let pieces = path.points().windows(2).map(|p| {
+                    stroke::Piece::capsule((p[0].x, p[0].y), (p[1].x, p[1].y), style.width)
+                });
+                raster_stroke(raster, visible, style.color, pieces, || { ink(dc, path, style); });
+            }
         }
         Kind::Ink { path, highlight: true } => {
             let _ = highlight(dc, path, style, visible);
@@ -147,10 +178,19 @@ fn draw(dc: HDC, m: &Mark, visible: Rect) {
         }
         Kind::Number { digits, .. } => {
             let r = disc(a, style.width, digits.len());
+            let fill = || unsafe { Ellipse(dc, r.x, r.y, r.right(), r.bottom()); };
             if !r.contains(b) {
-                arrow(dc, a, b, style);
+                // The original leader starts underneath the badge. Union it
+                // with the badge before blending, rather than doubling alpha
+                // where the stroke meets the curved rim.
+                let pieces = arrow_pieces(a, b, style.width).chain([stroke::Piece::disc(r)]);
+                raster_stroke(raster, visible, style.color, pieces, || {
+                    arrow(dc, a, b, style);
+                    fill();
+                });
+            } else {
+                raster.ellipse(r, visible, style.color, None, fill);
             }
-            unsafe { Ellipse(dc, r.x, r.y, r.right(), r.bottom()) };
             let Some(_font) = font(dc, r.h / 2, FW_BOLD) else { return };
             let c = style.color;
             let brightness = 299 * (c & 255) + 587 * ((c >> 8) & 255) + 114 * ((c >> 16) & 255);
@@ -170,6 +210,39 @@ fn draw(dc: HDC, m: &Mark, visible: Rect) {
     }
 }
 
+fn raster_stroke(
+    raster: &mut raster::Raster,
+    visible: Rect,
+    color: u32,
+    pieces: impl IntoIterator<Item = stroke::Piece>,
+    fallback: impl Fn(),
+) {
+    if !raster.can_raster() {
+        fallback();
+        return;
+    }
+    let mut tiles = stroke::Tiles::new(visible);
+    for piece in pieces {
+        if tiles.insert(piece).is_none() {
+            fallback();
+            return;
+        }
+    }
+    let mut scan = stroke::Scanline::default();
+    raster.paint(tiles.into_clipped(), color, |pieces, x, y, area| {
+        scan.shade(pieces, x, y, area);
+    }, fallback);
+}
+
+fn arrow_pieces(a: Point, b: Point, width: i32) -> impl Iterator<Item = stroke::Piece> {
+    let points = cap(a, b, width);
+    let head = stroke::Piece::head(points, width);
+    // Integer geometry can collapse both wings for a one-pixel drag. Keep
+    // the complete short shaft in that case instead of ending at the notch.
+    let end = if head.is_some() { points[2] } else { b };
+    std::iter::once(stroke::Piece::capsule(a, end, width)).chain(head)
+}
+
 fn line(dc: HDC, a: Point, b: Point, style: Style) {
     let Some(_pen) = pen(dc, style) else { return };
     unsafe { Polyline(dc, [native(a), native(b)].as_ptr(), 2) };
@@ -181,21 +254,25 @@ fn arrow(dc: HDC, a: Point, b: Point, style: Style) {
     unsafe { Polygon(dc, head.map(native).as_ptr(), 4) };
 }
 
+fn ink_dot(path: &Ink, style: Style) -> Rect {
+    let p = path.points()[0];
+    let d = style.width;
+    Rect::new(p.x - d / 2, p.y - d / 2, d, d)
+}
+
 fn ink(dc: HDC, path: &Ink, style: Style) -> bool {
-    let pts = path.points();
-    let p = pts[0];
     if path.dot() {
-        let d = style.width;
-        let (x, y) = (p.x - d / 2, p.y - d / 2);
+        let r = ink_dot(path, style);
         return unsafe {
-            if d == 1 {
-                Rectangle(dc, x, y, x + 1, y + 1) != 0
+            if r.w == 1 {
+                Rectangle(dc, r.x, r.y, r.right(), r.bottom()) != 0
             } else {
-                Ellipse(dc, x, y, x + d, y + d) != 0
+                Ellipse(dc, r.x, r.y, r.right(), r.bottom()) != 0
             }
         };
     }
     let Some(_pen) = pen(dc, style) else { return false };
+    let pts = path.points();
     unsafe { Polyline(dc, pts.as_ptr(), pts.len() as i32) != 0 }
 }
 
@@ -280,5 +357,21 @@ pub(super) fn measure((x, y): Point, style: Style, text: &[u16]) -> Rect {
         fallback
     } else {
         Rect::new(x, y, (r.right - x).max(1) + 2, h + 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn degenerate_short_arrow_keeps_full_shaft_and_normal_head_keeps_wings() {
+        let short = arrow_pieces((0, 0), (1, 0), 1).collect::<Vec<_>>();
+        let [stroke::Piece::Capsule { a, b, .. }] = short.as_slice() else {
+            panic!("one-pixel arrow should fall back to a complete shaft");
+        };
+        assert_eq!((*a, *b), ((0.5, 0.5), (1.5, 0.5)));
+        let long = arrow_pieces((0, 0), (42, 0), 3).collect::<Vec<_>>();
+        assert!(matches!(long.as_slice(), [stroke::Piece::Capsule { .. }, stroke::Piece::Head(_)]));
     }
 }

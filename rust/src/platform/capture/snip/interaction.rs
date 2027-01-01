@@ -16,7 +16,7 @@ impl Overlay {
             selection: Selection::default(), marks: Marks::default(),
             hover:None, bar:None, hide_tools:false, pressed:None, text_at:None, typing:false,
             selected_text:None, width_start:None, editor_rect:None,
-            confirmed:None, color:None, quit:false, pending_click:None,
+            confirmed:None, color:None, quit:false, pending_click:None, right_click:RightClick::default(),
         }
     }
 
@@ -80,7 +80,7 @@ impl Overlay {
         self.rebuild_bar();
     }
     pub(super) fn cursor(&self) -> PCWSTR {
-        if self.bar.as_ref().is_some_and(|b| b.contains(self.at)) { return IDC_HAND; }
+        if self.bar.as_ref().is_some_and(|b| b.contains(self.at)) { return IDC_ARROW; }
         if self.tool != Tool::Select && self.selection.rect.is_some_and(|s| s.contains(self.at)) {
             return if self.tool == Tool::Text { IDC_IBEAM } else { IDC_CROSS };
         }
@@ -99,6 +99,7 @@ impl Overlay {
         self.at = at;
         if self.typing { return; }
         self.hover = self.bar.as_ref().and_then(|bar| bar.hit(at));
+        if self.quit || self.right_click.held() { return; }
         if self.width_start.is_some() {
             self.preview_width(at);
             if msg == WM_LBUTTONUP { self.end_width(true); }
@@ -136,7 +137,7 @@ impl Overlay {
                 return;
             }
             if self.bar.as_ref().is_some_and(|bar| bar.contains(at)) {
-                self.pressed = self.hover;
+                self.pressed = self.hover.filter(|&cmd| toolbar::enabled(cmd, &self.marks));
                 if matches!(self.hover,Some(Command::Width(_))) { self.start_width(at); }
                 return;
             }
@@ -167,7 +168,7 @@ impl Overlay {
         }
         if self.marks.drawing() {
             if let Some(s) = self.selection.rect {
-                self.marks.update(s.clamp_point(at),shift);
+                self.marks.update_in(s,at,shift);
                 if msg == WM_LBUTTONUP {
                     if let Some(dirty) = self.marks.dirty() { self.damage.add(dirty); }
                     self.marks.finish();
@@ -183,8 +184,24 @@ impl Overlay {
             }
         }
     }
+    pub(super) fn shift_changed(&mut self, shift: bool) {
+        if self.finished() || self.typing || self.right_click.held()
+            || self.pressed.is_some() || self.width_start.is_some()
+        {
+            return;
+        }
+        // Do not re-dispatch a mouse move: a pending window click must not turn
+        // into a drag and an active stroke must not receive a new ink sample.
+        if self.marks.drawing() {
+            if let Some(s) = self.selection.rect {
+                self.marks.shift_changed(s, self.at, shift);
+            }
+        } else if self.selection.pressed() {
+            self.selection.update(self.bounds(), self.at, shift);
+        }
+    }
     pub(super) fn scroll(&mut self, delta:i32) {
-        if self.dragging() || self.typing || self.pressed.is_some() { return; }
+        if self.quit || self.right_click.held() || self.dragging() || self.typing || self.pressed.is_some() { return; }
         self.wheel += delta;
         let step = self.wheel / 120;
         self.wheel %= 120;
@@ -195,9 +212,13 @@ impl Overlay {
         } else if self.tool != Tool::Select { self.change_width(step); }
     }
     pub(super) fn key(&mut self, vk:u16, ctrl:bool, shift:bool, repeat:bool) {
-        if self.typing { return; }
-        if vk == VK_ESCAPE && !repeat { self.escape(); return; }
-        if self.dragging() || self.pressed.is_some() { return; }
+        if self.quit || self.typing { return; }
+        if vk == VK_ESCAPE && !repeat {
+            self.right_click.drain();
+            self.escape();
+            return;
+        }
+        if self.right_click.held() || self.dragging() || self.pressed.is_some() { return; }
         if vk == VK_DELETE && let Some(id) = self.selected_text.take() {
             self.marks.edit_text(id,self.physical_style(),Some(String::new()));
             self.refresh_selection();
@@ -223,8 +244,12 @@ impl Overlay {
             return;
         }
         if let Some(delta) = direction(vk,shift) {
+            let before = self.selection.ready();
             self.focus_text(None);
             self.selection.nudge(self.bounds(),delta);
+            if let Some(selection) = self.selection.ready() && Some(selection) != before {
+                self.monitor = self.targets.selection_monitor(selection,self.monitor);
+            }
             self.rebuild_bar();
             return;
         }

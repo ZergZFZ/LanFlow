@@ -13,13 +13,14 @@ mod text;
 mod interaction;
 mod repaint;
 mod editing;
+mod right_click;
 
 use std::{cell::RefCell, io, mem::zeroed, ptr, thread};
 use windows_sys::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::Gdi::{
-            BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            BeginPaint, EndPaint, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MonitorFromPoint, PAINTSTRUCT, UpdateWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -28,7 +29,7 @@ use windows_sys::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
                 SetThreadDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, GetCapture, GetKeyState, VK_SHIFT, VK_CONTROL, VK_ESCAPE, VK_RETURN},
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, GetCapture, GetKeyState, VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_ESCAPE, VK_RETURN},
             WindowsAndMessaging::*,
         },
     },
@@ -40,6 +41,7 @@ use frame::Frame;
 use selection::{Monitor, Point, Rect, Selection};
 use toolbar::Toolbar;
 use marks::Marks;
+use right_click::RightClick;
 use targets::Targets;
 use text::Entry;
 
@@ -75,6 +77,7 @@ struct Overlay {
     bar: Option<Toolbar>,
     hide_tools: bool,
     pressed: Option<Command>,
+    right_click: RightClick,
     width_start: Option<(Style, Option<Style>)>,
     targets: Targets,
     level: u8,
@@ -102,20 +105,23 @@ thread_local! {
 fn monitor(desktop: Rect, at: Point) -> Monitor {
     let pt = POINT { x: desktop.x + at.0, y: desktop.y + at.1 };
     let handle = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(desktop, handle).unwrap_or(Monitor { work: Rect::new(0, 0, desktop.w, desktop.h), dpi: 96 })
+}
+
+fn monitor_info(desktop: Rect, handle: HMONITOR) -> Option<Monitor> {
     let mut info: MONITORINFO = unsafe { zeroed() };
     info.cbSize = size_of::<MONITORINFO>() as u32;
-    let mut work = Rect::new(0, 0, desktop.w, desktop.h);
-    if unsafe { GetMonitorInfoW(handle, &mut info) } != 0 {
-        let r = info.rcWork;
-        if r.right > r.left && r.bottom > r.top {
-            work = Rect::new(r.left - desktop.x, r.top - desktop.y, r.right - r.left, r.bottom - r.top);
-        }
+    if handle.is_null() || unsafe { GetMonitorInfoW(handle, &mut info) } == 0 {
+        return None;
     }
+    let r = info.rcWork;
+    if r.right <= r.left || r.bottom <= r.top { return None; }
+    let work = Rect::new(r.left - desktop.x, r.top - desktop.y, r.right - r.left, r.bottom - r.top);
     let (mut dpi, mut vertical) = (96, 96);
     if unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical) } < 0 {
         dpi = 96;
     }
-    Monitor { work, dpi: dpi.clamp(96, 768) as i32 }
+    Some(Monitor { work, dpi: dpi.clamp(96, 768) as i32 })
 }
 
 // The class lives only for the duration of one snip. Registering before
@@ -193,14 +199,20 @@ fn run() -> Result<Option<Shot>, String> {
                     let submit = msg.hwnd == entry.hwnd() && msg.message == WM_KEYDOWN
                         && !entry.composing() && (msg.wParam == VK_ESCAPE as usize
                             || (msg.wParam == VK_RETURN as usize && GetKeyState(VK_SHIFT as i32) >= 0));
-                    let outside = msg.hwnd == hwnd && matches!(msg.message,WM_LBUTTONDOWN | WM_RBUTTONDOWN);
-                    if submit || outside {
-                        let commit = (submit && msg.wParam == VK_RETURN as usize) || (outside && msg.message == WM_LBUTTONDOWN);
+                    let outside = msg.hwnd == hwnd;
+                    let outside_right = outside && right_click::is_press(msg.message);
+                    let outside_left = outside && msg.message == WM_LBUTTONDOWN;
+                    if submit || outside_left || outside_right {
+                        let commit = (submit && msg.wParam == VK_RETURN as usize) || outside_left;
                         let finished = edit.take().unwrap().take();
-                        OVERLAY.with_borrow_mut(|state| if let Some(o) = state {
+                        let capture = OVERLAY.with_borrow_mut(|state| state.as_mut().is_some_and(|o| {
                             let (at,style,value) = finished;
                             o.finish_text(commit,at,style,value);
-                        });
+                            if !outside_right { return false; }
+                            o.press_right(true);
+                            o.right_click.held()
+                        }));
+                        if capture { capture_right(hwnd); }
                         InvalidateRect(hwnd,ptr::null(),0);
                         // Don't forward the same click to the newly restored toolbar.
                         continue;
@@ -232,6 +244,37 @@ fn run() -> Result<Option<Shot>, String> {
     overlay.confirmed.map(|(rect, action)| overlay.frame.crop(rect, action, &overlay.marks)).transpose()
 }
 
+fn capture_lost(hwnd: HWND) {
+    let result = OVERLAY.with_borrow_mut(|s| s.as_mut().map(Overlay::capture_lost));
+    if let Some((redraw, quit)) = result {
+        unsafe {
+            if redraw { InvalidateRect(hwnd, ptr::null(), 0); }
+            if quit { PostQuitMessage(0); }
+        }
+    }
+}
+
+fn capture_right(hwnd: HWND) {
+    // Already dragging with the left button? Keep its capture until the right up.
+    // SetCapture can call window procedures; no overlay borrow is held here.
+    unsafe {
+        if GetCapture() != hwnd {
+            SetCapture(hwnd);
+            if GetCapture() != hwnd { capture_lost(hwnd); }
+        }
+    }
+}
+
+fn quit_overlay(wait_for_right: bool) {
+    if OVERLAY.with_borrow_mut(|s| s.as_mut().is_some_and(|o| o.request_exit(wait_for_right))) {
+        unsafe { PostQuitMessage(0); }
+    }
+}
+
+fn is_shift_key(wp: WPARAM) -> bool {
+    matches!(wp as u16, VK_SHIFT | VK_LSHIFT | VK_RSHIFT)
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // All pointer events are local to this overlay. Signed client coordinates
     // are relative to the top-left of the virtual desktop, not the primary.
@@ -248,30 +291,47 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_ERASEBKGND => return 1,
+            // DefWindowProc turns a right button release into WM_CONTEXTMENU.
+            // Handle both here without altering the native child EDIT's messages.
+            WM_CONTEXTMENU => return 0,
+            WM_KEYUP if !is_shift_key(wp) => return DefWindowProcW(hwnd, msg, wp, lp),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_LBUTTONUP
-            | WM_RBUTTONDOWN | WM_KEYDOWN | WM_MOUSEWHEEL => {
+            | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN | WM_KEYUP | WM_MOUSEWHEEL => {
                 let at = (lp as i16 as i32, (lp >> 16) as i16 as i32);
                 let shift = GetKeyState(VK_SHIFT as i32) < 0;
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 let result = OVERLAY.with_borrow_mut(|slot| {
                     let overlay = slot.as_mut()?;
+                    if overlay.ready_to_exit() { return None; }
                     let before = overlay.visual();
                     match msg {
-                        WM_RBUTTONDOWN => overlay.escape(),
+                        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => overlay.press_right(false),
+                        WM_RBUTTONUP => overlay.release_right(),
+                        WM_KEYDOWN | WM_KEYUP if is_shift_key(wp) => {
+                            if msg == WM_KEYUP || lp & (1 << 30) == 0 {
+                                // Use the aggregate state: releasing one Shift
+                                // while the other is held keeps the constraint.
+                                overlay.shift_changed(shift);
+                            }
+                        }
                         WM_KEYDOWN => overlay.key(wp as u16,ctrl,shift,lp & (1 << 30) != 0),
                         WM_MOUSEWHEEL => overlay.scroll((wp >> 16) as i16 as i32),
                         _ => overlay.pointer(msg,at,shift),
                     }
                     overlay.changed(before);
-                    let done = overlay.confirmed.is_some() || overlay.quit || overlay.color.is_some();
+                    let right_held = overlay.right_click.held();
+                    let done = overlay.ready_to_exit();
                     let drag = overlay.dragging() || overlay.pressed.is_some();
-                    Some((overlay.invalidations(), overlay.cursor(), done, drag))
+                    Some((overlay.invalidations(), overlay.cursor(), done, drag, right_held))
                 });
-                if let Some((redraw, cursor, done, drag)) = result {
+                if let Some((redraw, cursor, done, drag, right_held)) = result {
                     if done {
+                        if msg == WM_RBUTTONUP && GetCapture() == hwnd { ReleaseCapture(); }
                         PostQuitMessage(0);
                     } else {
-                        if drag && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                        if right_held {
+                            if right_click::is_press(msg) { capture_right(hwnd); }
+                        } else if drag && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                             SetCapture(hwnd);
                         } else if !drag && GetCapture() == hwnd {
                             ReleaseCapture();
@@ -283,24 +343,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
             }
-            WM_CAPTURECHANGED => {
-                let cancelled = OVERLAY.with_borrow_mut(|s| {
-                    let o = s.as_mut()?;
-                    o.pressed = None;
-                    o.width_start?;
-                    o.end_width(false);
-                    Some(())
-                });
-                if cancelled.is_some() { InvalidateRect(hwnd,ptr::null(),0); }
-                if OVERLAY.with_borrow(|s| s.as_ref().is_some_and(|o| o.dragging())) {
-                    PostQuitMessage(0);
-                }
-            }
-            WM_SYSKEYDOWN if wp == VK_ESCAPE as usize => PostQuitMessage(0),
+            WM_CAPTURECHANGED => capture_lost(hwnd),
+            WM_SYSKEYDOWN if wp == VK_ESCAPE as usize => quit_overlay(true),
             WM_KILLFOCUS if IsChild(hwnd,wp as HWND) != 0 => return 0,
-            WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize => PostQuitMessage(0),
+            WM_ACTIVATE if (wp & 0xffff) == WA_INACTIVE as usize => quit_overlay(false),
             WM_CLOSE | WM_CANCELMODE | WM_KILLFOCUS | WM_DISPLAYCHANGE
-            | WM_DPICHANGED | WM_DESTROY => PostQuitMessage(0),
+            | WM_DPICHANGED | WM_DESTROY => quit_overlay(false),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
     }

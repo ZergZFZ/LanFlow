@@ -1,10 +1,12 @@
 //! Capture starts only from an explicit user command. No screen history or disk cache.
 pub mod ocr;
 pub mod pin;
+mod save;
 pub mod snip;
 
+pub use save::{SaveError, SaveErrorKind, SavePlan, SaveStage, encode_png, save_png};
 use image::RgbaImage;
-use std::{io, path::Path, ptr};
+use std::{io, ptr};
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HWND},
     System::{DataExchange::{OpenClipboard, EmptyClipboard, SetClipboardData, CloseClipboard},
@@ -44,8 +46,28 @@ pub fn copy_image(image: &RgbaImage, owner: isize) -> Result<(),String> {
 }
 
 pub fn copy_text(text: &str, owner: isize) -> Result<(),String> {
-    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    copy_data(&bytes,CF_UNICODETEXT as u32,owner)
+    copy_text_with(text, |bytes| copy_data(bytes,CF_UNICODETEXT as u32,owner))
+}
+
+fn copy_text_with(text: &str, write: impl FnOnce(&[u8]) -> Result<(),String>) -> Result<(),String> {
+    if text.is_empty() { return Err("没有可以复制的文字。".into()); }
+    if text.contains('\0') { return Err("文字含有无法复制的空字符，请移除后重试。".into()); }
+    // CF_UNICODETEXT requires CRLF and one terminating NUL. Preserve existing
+    // CRLF while translating either form of a standalone line break.
+    let mut units = text.encode_utf16().peekable();
+    let mut bytes = Vec::new();
+    while let Some(unit) = units.next() {
+        match unit {
+            13 => {
+                if units.peek() == Some(&10) { units.next(); }
+                bytes.extend_from_slice(&[13,0,10,0]);
+            }
+            10 => bytes.extend_from_slice(&[13,0,10,0]),
+            _ => bytes.extend_from_slice(&unit.to_le_bytes()),
+        }
+    }
+    bytes.extend_from_slice(&[0,0]);
+    write(&bytes)
 }
 
 fn copy_data(data: &[u8], format: u32, owner: isize) -> Result<(),String> {
@@ -64,29 +86,29 @@ fn copy_data(data: &[u8], format: u32, owner: isize) -> Result<(),String> {
         let ok = EmptyClipboard() != 0 && !SetClipboardData(format,memory).is_null();
         let error = io::Error::last_os_error();
         CloseClipboard();
-        if !ok { GlobalFree(memory); return Err(format!("无法复制截图：{error}")); }
+        if !ok { GlobalFree(memory); return Err(format!("无法写入剪贴板：{error}")); }
         // Clipboard owns the HGLOBAL on success.
     }
-    Ok(())
-}
-
-pub fn save_png(image: &RgbaImage, destination: &Path) -> Result<(), String> {
-    let mut path = destination.to_path_buf();
-    if path.extension().is_none() { path.set_extension("png"); }
-    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
-        return Err("请选择 .png 文件名".into());
-    }
-    let parent = path.parent().ok_or("保存路径无效")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("无法创建截图文件：{e}"))?;
-    image.write_to(file.as_file_mut(),image::ImageFormat::Png).map_err(|e| format!("PNG 编码失败：{e}"))?;
-    file.as_file().sync_all().map_err(|e| format!("写入截图失败：{e}"))?;
-    file.persist_noclobber(path).map_err(|e| format!("保存失败，请使用新文件名：{}",e.error))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_clipboard_validates_input_normalizes_newlines_and_propagates_failure() {
+        for text in ["", "before\0after"] {
+            assert!(copy_text_with(text, |_| panic!("invalid text must not call the writer")).is_err());
+        }
+        let text = "中文😀\na\r\nb\rc";
+        let expected: Vec<u8> = "中文😀\r\na\r\nb\r\nc\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(copy_text_with(text, |bytes| {
+            assert_eq!(bytes, expected.as_slice());
+            Err("clipboard busy".into())
+        }), Err("clipboard busy".into()));
+        assert!(copy_text_with(text, |bytes| { assert_eq!(bytes, expected.as_slice()); Ok(()) }).is_ok());
+    }
     #[test]
     fn clipboard_dib_is_bottom_up_and_preserves_red_blue() {
         let image = RgbaImage::from_raw(1,2,vec![1,2,3,255,4,5,6,255]).unwrap();

@@ -61,7 +61,7 @@ impl Damage {
 
 pub(super) struct Visual {
     region:Option<Rect>, bar:Option<Rect>, hint:Option<Rect>, lens:Option<Rect>, stroke:Option<Rect>,
-    selected:bool, hover:Option<Command>, tool:Tool, dpi:i32, at:Point,
+    selected:bool, hover:Option<Command>, pressed:Option<Command>, tool:Tool, dpi:i32, at:Point,
 }
 
 impl Overlay {
@@ -93,7 +93,7 @@ impl Overlay {
         Visual { region:self.region(), bar, hint:Some(hint),
             lens:self.loupe_visible().then(|| lens::bounds(self.monitor,self.at)),
             stroke:self.marks.dirty(), selected:self.selection.ready().is_some(),
-            hover:self.hover, tool:self.tool, dpi:self.monitor.dpi, at:self.at }
+            hover:self.hover, pressed:self.pressed, tool:self.tool, dpi:self.monitor.dpi, at:self.at }
     }
     pub(super) fn changed(&mut self, old:Visual) {
         let now=self.visual();
@@ -109,7 +109,7 @@ impl Overlay {
             }
         };
         pair(old.hint,now.hint,geometry);
-        pair(old.bar,now.bar,old.hover!=now.hover || old.tool!=now.tool);
+        pair(old.bar,now.bar,old.hover!=now.hover || old.pressed!=now.pressed || old.tool!=now.tool);
         pair(old.lens,now.lens,old.at!=now.at);
         pair(old.stroke,now.stroke,true);
         if self.marks.drawing() && now.stroke.is_none() { self.refresh_selection(); }

@@ -3,10 +3,22 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::{Path, PathBuf}};
 
 #[derive(Debug)]
+pub enum GroupDisposition {
+    /// Move to another group using its index in the original snapshot.
+    MoveTo(usize),
+    /// Append a new group and move the source records into it.
+    MoveToNew(String),
+    /// Remove the workspace records without touching their target files.
+    RemoveItems,
+}
+
+#[derive(Debug)]
 pub enum Edit {
     AddGroup(String),
     RenameGroup { group: usize, name: String },
     RemoveGroup(usize),
+    /// Delete a non-empty group only with an explicit disposition for its items.
+    DeleteGroup { group: usize, disposition: GroupDisposition },
     Add { group: Option<usize>, name: String, path: String, aliases: String },
     Update { id: usize, group: usize, name: String, path: String, aliases: String },
     Remove(usize),
@@ -109,15 +121,44 @@ impl Workspace {
         Ok(Value::String(name.into()))
     }
 
+    fn target_group(&self, group: Option<usize>) -> Option<usize> {
+        group.or_else(|| self.groups.iter().position(|name| name.trim() == "常用"))
+    }
+
     fn destination(&self, groups: &mut Vec<Value>, group: Option<usize>) -> Result<usize, String> {
-        if let Some(id) = group {
+        if let Some(id) = self.target_group(group) {
             return groups.get(id).map(|_| id).ok_or_else(|| "分组不存在".into());
-        }
-        if let Some(id) = self.groups.iter().position(|name| name.trim() == "常用") {
-            return Ok(id);
         }
         groups.push(json!({"name": "常用", "items": []}));
         Ok(groups.len() - 1)
+    }
+
+    // The preview and the write must agree about case, aliases of separators,
+    // and which occurrence of a duplicate survives. Never reserve a failed path.
+    fn drop_items<'a>(&self, group: Option<usize>, paths: &'a [PathBuf])
+        -> impl Iterator<Item = Result<Value, String>> + 'a
+    {
+        let target = self.target_group(group);
+        let invalid = self.document.is_none() || target.is_some_and(|id| id >= self.groups.len());
+        let existing: HashSet<_> = self.items.iter().filter(|item| Some(item.group) == target)
+            .map(|item| path_key(&item.path)).collect();
+        let mut accepted = HashSet::new();
+        paths.iter().map(move |path| {
+            if invalid { return Err("目标分组不可写".into()); }
+            let path = path.to_str().ok_or("路径编码不受支持")?;
+            let key = path_key(path);
+            if existing.contains(&key) { return Err("分组内重复".into()); }
+            if accepted.contains(&key) { return Err("本批次重复".into()); }
+            let item = new_item("", path, "")?;
+            accepted.insert(key);
+            Ok(item)
+        })
+    }
+
+    /// Check each dropped path in order, without creating a group or saving.
+    /// Run on a worker: this inspects metadata of eligible local targets.
+    pub fn review_drop(&self, group: Option<usize>, paths: &[PathBuf]) -> Vec<Result<(), String>> {
+        self.drop_items(group, paths).map(|item| item.map(|_| ())).collect()
     }
 
     fn item(&self, id: usize) -> Result<&Item, String> {
@@ -152,6 +193,22 @@ impl Workspace {
         Ok(())
     }
 
+    fn check_move_paths<'a>(
+        &self,
+        group: usize,
+        selected: impl IntoIterator<Item = &'a Item>,
+        key: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        let mut seen: HashSet<_> = self.items.iter().filter(|item| item.group == group)
+            .filter_map(|item| key(&item.path)).collect();
+        for path in selected.into_iter().filter_map(|item| key(&item.path)) {
+            if !seen.insert(path) {
+                return Err("目标分组或所选项目中有重复路径".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Apply display indices from this snapshot only. Call on a worker: new paths
     /// are checked on disk. Errors never mutate either the snapshot or its source.
     pub fn edited(&self, edit: Edit) -> Result<(Workspace, Option<usize>), String> {
@@ -175,6 +232,43 @@ impl Workspace {
                 }
                 groups.remove(group);
                 groups.len().checked_sub(1).map(|last| last.min(group))
+            }
+            Edit::DeleteGroup { group, disposition } => {
+                if items_mut(groups, group)?.is_empty() {
+                    return Err("只能通过此操作删除非空分组".into());
+                }
+                let target = match disposition {
+                    GroupDisposition::MoveTo(target) => {
+                        if target == group {
+                            return Err("目标分组不能是源分组".into());
+                        }
+                        if target >= groups.len() {
+                            return Err("分组不存在".into());
+                        }
+                        Some(target)
+                    }
+                    GroupDisposition::MoveToNew(name) => {
+                        let name = self.group_name(&name, None)?;
+                        groups.push(json!({"name": name, "items": []}));
+                        Some(groups.len() - 1)
+                    }
+                    GroupDisposition::RemoveItems => None,
+                };
+                if let Some(target) = target {
+                    let selected = self.items.iter().filter(|item| item.group == group);
+                    // Pathless WPF records (e.g. commands) have no path to collide.
+                    self.check_move_paths(target, selected, |path| {
+                        (!path.trim().is_empty()).then(|| path_key(path))
+                    })?;
+                    // Keep the stored order, even when the source is displayed by frequency.
+                    let moved = std::mem::take(items_mut(groups, group)?);
+                    items_mut(groups, target)?.extend(moved);
+                }
+                groups.remove(group);
+                match target {
+                    Some(target) => Some(target - usize::from(target > group)),
+                    None => groups.len().checked_sub(1).map(|last| last.min(group)),
+                }
             }
             Edit::Add { group, name, path, aliases } => {
                 let group = self.destination(groups, group)?;
@@ -230,13 +324,7 @@ impl Workspace {
                 if selected.is_empty() {
                     return Err("所选项目已在目标分组中".into());
                 }
-                let mut seen: HashSet<_> = self.items.iter().filter(|item| item.group == group)
-                    .map(|item| path_key(&item.path)).collect();
-                for item in &selected {
-                    if !seen.insert(path_key(&item.path)) {
-                        return Err("目标分组或所选项目中有重复路径".into());
-                    }
-                }
+                self.check_move_paths(group, selected.iter().copied(), |path| Some(path_key(path)))?;
                 let moved = take_items(groups, &selected)?;
                 items_mut(groups, group)?.extend(moved);
                 Some(group)
@@ -274,23 +362,14 @@ impl Workspace {
                 Some(to)
             }
             Edit::DropPaths { group, paths } => {
-                let group = self.destination(groups, group)?;
-                let items = items_mut(groups, group)?;
+                let target = self.destination(groups, group)?;
+                let items = items_mut(groups, target)?;
                 let start = items.len();
-                let mut seen: HashSet<_> = self.items.iter().filter(|item| item.group == group)
-                    .map(|item| path_key(&item.path)).collect();
-                for path in &paths {
-                    let Some(path) = path.to_str() else { continue };
-                    let key = path_key(path);
-                    if !seen.contains(&key) && let Ok(raw) = new_item("", path, "") {
-                        seen.insert(key);
-                        items.push(raw);
-                    }
-                }
+                items.extend(self.drop_items(group, &paths).filter_map(Result::ok));
                 if items.len() == start {
                     return Err("没有可添加的新项目：路径重复、不存在或不支持".into());
                 }
-                Some(group)
+                Some(target)
             }
         };
         // A successful edit always saves a new snapshot and replaces undo.
@@ -300,6 +379,9 @@ impl Workspace {
         Ok((Self::project(document, self.source_dir.clone())?, selected))
     }
 }
+
+#[cfg(test)]
+mod delete_group_tests;
 
 #[cfg(test)]
 mod tests {
@@ -328,6 +410,36 @@ mod tests {
 
     fn reload(data: &Workspace) -> Workspace {
         Workspace::from_bytes(&data.to_bytes().unwrap(), Path::new(".")).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_is_read_only_and_uses_the_same_destination_and_rules_as_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("说明.txt");
+        std::fs::write(&path, "test").unwrap();
+        let paths = vec![
+            path.clone(),
+            dir.path().join("说明.TXT"),
+            dir.path().join("missing.pdf"),
+            dir.path().join("网址.url"),
+            dir.path().to_owned(),
+        ];
+        let data = fixture();
+        let before = data.to_bytes().unwrap();
+        let result = data.review_drop(None, &paths);
+        assert_eq!(result.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, false, false, true]);
+        assert_eq!(result[1], Err("本批次重复".into()));
+        assert_eq!(data.to_bytes().unwrap(), before);
+        let (added, group) = data.edited(Edit::DropPaths { group: None, paths: paths.clone() }).unwrap();
+        assert_eq!(group, Some(3));
+        assert_eq!(added.groups[3], "常用");
+        assert_eq!(added.items.len(), data.items.len() + 2);
+        assert_eq!(added.review_drop(None, &paths)[0], Err("分组内重复".into()));
+        assert_eq!(added.review_drop(Some(0), &paths), result);
+        assert!(added.review_drop(Some(99), &paths).iter().all(Result::is_err));
+        let (sorted, _) = added.edited(Edit::DropPaths { group: Some(0), paths: vec![path] }).unwrap();
+        assert_eq!(&names(&reload(&sorted))[..4], ["b", "c", "a", "说明"]);
     }
 
     #[test]

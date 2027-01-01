@@ -15,7 +15,7 @@ pub(super) fn union(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
 
-pub(super) fn constrained((x, y): Point, (u, v): Point, square: bool) -> Point {
+pub(super) fn constrained((x, y): Point, (u, v): Point, square: bool, clip: Option<Rect>) -> Point {
     let (dx, dy) = (u - x, v - y);
     let (w, h) = (dx.abs(), dy.abs());
     if !square {
@@ -27,8 +27,28 @@ pub(super) fn constrained((x, y): Point, (u, v): Point, square: bool) -> Point {
             return (x, v);
         }
     }
-    let side = if square { w.max(h) } else { (w + h + 1) / 2 };
-    (x + if dx < 0 { -side } else { side }, y + if dy < 0 { -side } else { side })
+    let mut side = if square { w.max(h) } else { (w + h + 1) / 2 };
+    let axis = |delta: i32, backward: i32, forward: i32| {
+        // A square drawn along a single axis has no pointer direction on the
+        // other axis. Prefer the usual positive side unless it would shorten
+        // the square and the opposite side has more room.
+        if delta < 0 || (delta == 0 && forward < side && backward > forward) {
+            (-1, backward)
+        } else {
+            (1, forward)
+        }
+    };
+    let (sx, sy) = if let Some(r) = clip {
+        let (sx, room_x) = axis(dx, x - r.x, r.right() - 1 - x);
+        let (sy, room_y) = axis(dy, y - r.y, r.bottom() - 1 - y);
+        // Shorten along the snapped ray, rather than clamping x and y
+        // independently and losing the 45° direction.
+        side = side.min(room_x).min(room_y);
+        (sx, sy)
+    } else {
+        (if dx < 0 { -1 } else { 1 }, if dy < 0 { -1 } else { 1 })
+    };
+    (x + sx * side, y + sy * side)
 }
 
 pub(super) fn native((x, y): Point) -> POINT {
@@ -62,12 +82,14 @@ impl Ink {
         pts.len() == 1 || (pts.len() == 2 && point(pts[0]) == point(pts[1]))
     }
 
+    pub fn constrain(&mut self, end: Option<Point>) {
+        self.straight = end.map(|at| [self.line[0], native(at)]);
+    }
+
     // Midpoint quadratic adapted from LingCore/WinShun src/capture/LiveStroke.cpp
     // (MIT), centreline/flatten. Only the trailing straight segment is unsettled.
     // Keep flattened GDI points so neither repaint nor erasing rebuilds a path.
-    pub fn push(&mut self, at: Point, shift: bool) {
-        let first = self.line[0];
-        self.straight = shift.then(|| [first, native(constrained(point(first), at, false))]);
+    pub fn push(&mut self, at: Point) {
         let last = *self.line.last().unwrap();
         if point(last) == at {
             return;

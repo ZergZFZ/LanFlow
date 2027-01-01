@@ -3,13 +3,16 @@
 mod backup;
 mod clipping;
 mod editor;
+mod import;
 mod launcher;
 mod organizer;
 mod panel;
 mod prefs;
+mod search;
 mod session;
 mod settings;
 mod transfer;
+mod ui;
 
 use session::Session;
 use gpui::{prelude::*, *};
@@ -65,13 +68,15 @@ fn main() {
         gpui_component::set_locale("zh-CN");
         let bounds = Bounds::centered(None, size(px(INITIAL_SIZE.0), px(INITIAL_SIZE.1)), cx);
         let opts = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("FlickD · 轻启 3.0 Beta 4".into()), appears_transparent: true, ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(concat!("FlickD · 轻启 ", env!("CARGO_PKG_VERSION")).into()), appears_transparent: true, ..Default::default() }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(440.))),
             show, focus: show && !options.smoke,
             ..Default::default()
         };
-        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() { cx.quit(); }
+        }).detach();
         cx.open_window(opts, |window, cx| {
             let view = cx.new(|cx| launcher::Launcher::new(session, shell, &options, window, cx));
             let guard = view.downgrade();

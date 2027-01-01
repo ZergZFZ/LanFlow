@@ -8,8 +8,31 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 
+/// Coordinates in the original (unpadded) screenshot, normalized to 0..=1.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct LineBounds {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct Recognition {
+    pub text: String,
+    /// One entry per non-empty line. Missing geometry never discards good text.
+    pub bounds: Vec<Option<LineBounds>>,
+}
+
 /// Blocks until recognition finishes. Call from an MTA or uninitialized worker, not the UI.
 pub fn recognize(image: &RgbaImage) -> Result<String, String> {
+    recognize_with_lines(image).map(|result| result.text)
+}
+
+/// Return only owned text and rectangles. No WinRT object leaves this worker.
+pub fn recognize_with_lines(image: &RgbaImage) -> Result<Recognition, String> {
     if image.width() == 0 || image.height() == 0 {
         return Err("图片为空，请重新选择截图区域。".into());
     }
@@ -45,15 +68,15 @@ pub fn recognize(image: &RgbaImage) -> Result<String, String> {
     }
 
     let limit = OcrEngine::MaxImageDimension().map_err(ocr_error)?;
-    let pixels = prepare(image, limit)?;
+    let (pixels, content) = prepare(image, limit)?;
     let bitmap = to_bitmap(&pixels).map_err(ocr_error)?;
     let mut last_error = None;
     let mut recognized = false;
     for (_, language) in languages {
         let result = OcrEngine::TryCreateFromLanguage(&language)
-            .and_then(|engine| read_lines(&engine, &bitmap));
+            .and_then(|engine| read_lines(&engine, &bitmap, content));
         match result {
-            Ok(text) if !text.is_empty() => return Ok(text),
+            Ok(result) if !result.text.is_empty() => return Ok(result),
             Ok(_) => recognized = true,
             Err(e) => last_error = Some(e),
         }
@@ -79,7 +102,15 @@ fn priority(tag: &str) -> u8 {
     }
 }
 
-fn prepare(image: &RgbaImage, limit: u32) -> Result<GrayImage, String> {
+#[derive(Clone, Copy)]
+struct Content {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn prepare(image: &RgbaImage, limit: u32) -> Result<(GrayImage, Content), String> {
     const MIN_SIDE: u32 = 40;
     if limit < MIN_SIDE {
         return Err("Windows OCR 返回的图片尺寸限制无效。".into());
@@ -105,14 +136,15 @@ fn prepare(image: &RgbaImage, limit: u32) -> Result<GrayImage, String> {
         imageops::resize(&gray, width, height, imageops::FilterType::Triangle)
     };
     // Very thin crops may hit the maximum long edge before the short edge is usable.
+    let x = MIN_SIDE.saturating_sub(width) / 2;
+    let y = MIN_SIDE.saturating_sub(height) / 2;
+    let content = Content { x, y, width, height };
     if width >= MIN_SIDE && height >= MIN_SIDE {
-        return Ok(resized);
+        return Ok((resized, content));
     }
     let mut padded = GrayImage::from_pixel(width.max(MIN_SIDE), height.max(MIN_SIDE), Luma([255]));
-    let x = i64::from((padded.width() - width) / 2);
-    let y = i64::from((padded.height() - height) / 2);
-    imageops::replace(&mut padded, &resized, x, y);
-    Ok(padded)
+    imageops::replace(&mut padded, &resized, i64::from(x), i64::from(y));
+    Ok((padded, content))
 }
 
 fn to_bitmap(pixels: &GrayImage) -> windows::core::Result<SoftwareBitmap> {
@@ -126,16 +158,43 @@ fn to_bitmap(pixels: &GrayImage) -> windows::core::Result<SoftwareBitmap> {
     )
 }
 
-fn read_lines(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> windows::core::Result<String> {
-    let lines = engine.RecognizeAsync(bitmap)?.get()?.Lines()?;
-    let mut text = Vec::new();
-    for i in 0..lines.Size()? {
-        let line = lines.GetAt(i)?.Text()?.to_string();
-        if !line.trim().is_empty() {
-            text.push(line);
+fn line_bounds(words: impl Iterator<Item = windows::Foundation::Rect>, content: Content) -> Option<LineBounds> {
+    let mut b = LineBounds { left: 1., top: 1., right: 0., bottom: 0. };
+    let x = |v: f32| ((v - content.x as f32) / content.width as f32).clamp(0., 1.);
+    let y = |v: f32| ((v - content.y as f32) / content.height as f32).clamp(0., 1.);
+    for word in words {
+        let left = x(word.X);
+        let top = y(word.Y);
+        let right = x(word.X + word.Width);
+        let bottom = y(word.Y + word.Height);
+        if left < right && top < bottom {
+            b.left = b.left.min(left);
+            b.top = b.top.min(top);
+            b.right = b.right.max(right);
+            b.bottom = b.bottom.max(bottom);
         }
     }
-    Ok(text.join("\n"))
+    (b.left < b.right && b.top < b.bottom).then_some(b)
+}
+
+fn read_lines(engine: &OcrEngine, bitmap: &SoftwareBitmap, content: Content) -> windows::core::Result<Recognition> {
+    let lines = engine.RecognizeAsync(bitmap)?.get()?.Lines()?;
+    let mut result = Recognition::default();
+    for i in 0..lines.Size()? {
+        let line = lines.GetAt(i)?;
+        let text = line.Text()?.to_string();
+        if text.trim().is_empty() { continue; }
+        if !result.text.is_empty() {
+            result.text.push('\n');
+        }
+        result.text.push_str(&text);
+        let bounds = line.Words().ok().and_then(|words| {
+            let rects = (0..words.Size().ok()?).filter_map(|j| words.GetAt(j).ok()?.BoundingRect().ok());
+            line_bounds(rects, content)
+        });
+        result.bounds.push(bounds);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -159,7 +218,7 @@ mod tests {
     #[test]
     fn scales_and_pads_without_stretching() {
         for (w, h, expected) in [(80, 24, (160, 48)), (640, 160, (320, 80)), (640, 2, (320, 40))] {
-            let pixels = prepare(&RgbaImage::new(w, h), 320).unwrap();
+            let (pixels, _) = prepare(&RgbaImage::new(w, h), 320).unwrap();
             assert_eq!(pixels.dimensions(), expected);
         }
     }
@@ -170,7 +229,23 @@ mod tests {
         image.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
         image.put_pixel(1, 0, Rgba([0, 0, 255, 255]));
         image.put_pixel(2, 0, Rgba([0, 0, 0, 128]));
-        assert_eq!(&prepare(&image, 40).unwrap().as_raw()[..4], &[77, 29, 127, 255]);
+        assert_eq!(&prepare(&image, 40).unwrap().0.as_raw()[..4], &[77, 29, 127, 255]);
+    }
+
+    #[test]
+    fn review_rects_union_words_and_remove_ocr_padding() {
+        use windows::Foundation::Rect;
+        let (_, content) = prepare(&RgbaImage::new(640, 40), 320).unwrap();
+        let words = [
+            Rect { X: 80., Y: 15., Width: 30., Height: 6. },
+            Rect { X: 180., Y: 19., Width: 60., Height: 14. },
+        ];
+        assert_eq!(line_bounds(words.into_iter(), content), Some(LineBounds {
+            left: 0.25, top: 0.25, right: 0.75, bottom: 1.,
+        }));
+        let padding = Rect { X: 0., Y: 1., Width: 20., Height: 8. };
+        assert_eq!(line_bounds([padding].into_iter(), content), None);
+        assert_eq!(line_bounds(std::iter::empty(), content), None);
     }
 
     #[test]
@@ -195,8 +270,10 @@ mod tests {
                 }
             }
         }
-        let text = recognize(&image).unwrap();
-        let compact: String = text.split_whitespace().collect();
+        let result = recognize_with_lines(&image).unwrap();
+        assert_eq!(result.bounds.len(), result.text.lines().count());
+        assert!(result.bounds.iter().flatten().any(|b| b.left < 0.5 && b.right > 0.5));
+        let compact: String = result.text.split_whitespace().collect();
         assert_eq!(compact.to_ascii_uppercase(), "HELLO");
     }
 }

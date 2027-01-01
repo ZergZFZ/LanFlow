@@ -104,6 +104,99 @@ fn shift_snaps_from_anchor_and_releases_without_drift() {
 }
 
 #[test]
+fn shift_constrains_marks_in_the_viewport_and_preserves_the_snapped_slope() {
+    // Annotations use document coordinates; the viewport can move past them.
+    let viewport = Rect::new(-50, -20, 101, 41);
+    for (start, mouse, end) in [
+        ((-45, 20), (35, -20), (-5, -20)), // NE hits the top edge.
+        ((45, 20), (-35, -20), (5, -20)),  // NW
+        ((-45, -20), (35, 20), (-5, 20)),  // SE
+        ((45, -20), (-35, 20), (5, 20)),   // SW
+        ((0, 0), (100, 8), (50, 0)),      // Horizontal to the last included pixel.
+        ((0, 0), (-3, 100), (0, 20)),     // Vertical, mouse outside the viewport.
+    ] {
+        for tool in [Tool::Arrow, Tool::Line, Tool::Pen, Tool::Highlight, Tool::Number] {
+            let mut m = Marks::default();
+            m.begin(tool, STYLE, start);
+            m.update_in(viewport, mouse, true);
+            let mark = m.layers().next().unwrap();
+            assert_eq!(mark.end, end, "{tool:?} from {start:?} toward {mouse:?}");
+            if let Kind::Ink { path, .. } = &mark.kind {
+                let tip = path.points().last().unwrap();
+                assert_eq!((tip.x, tip.y), end);
+            }
+            m.finish();
+            assert_eq!(m.items[0].end, end);
+        }
+    }
+
+    for (viewport, mouse, end) in [
+        (Rect::new(0, 0, 1, 20), (6, 20), (0, 19)),
+        (Rect::new(0, 0, 20, 1), (20, 6), (19, 0)),
+        (Rect::new(0, 0, 1, 1), (6, 6), (0, 0)),
+    ] {
+        let mut m = Marks::default();
+        m.begin(Tool::Arrow, STYLE, (0, 0));
+        m.update_in(viewport, mouse, true);
+        m.finish();
+        assert_eq!(m.items.last().map(|m| m.end), (end != (0, 0)).then_some(end));
+    }
+}
+
+#[test]
+fn shift_square_uses_available_room_when_the_pointer_axis_has_no_direction() {
+    let viewport = Rect::new(0, 0, 41, 41);
+    for tool in [Tool::Rectangle, Tool::Ellipse] {
+        for (start, mouse, end) in [
+            ((5, 40), (30, 40), (30, 15)),
+            ((40, 5), (40, 30), (15, 30)),
+            ((5, 0), (30, 0), (30, 25)),
+        ] {
+            let mut m = Marks::default();
+            m.begin(tool, STYLE, start);
+            m.update_in(viewport, mouse, true);
+            assert_eq!(m.layers().next().map(|m| m.end), Some(end));
+        }
+    }
+}
+
+#[test]
+fn shift_changes_live_geometry_without_sampling_ink_or_committing() {
+    let viewport = Rect::new(0, 0, 101, 41);
+    let (start, middle, last) = ((5, 40), (37, 23), (85, 0));
+    let points = |m: &Marks| -> Vec<Point> {
+        let Kind::Ink { path, .. } = &m.layers().next().unwrap().kind else { panic!() };
+        path.points().iter().map(|p| (p.x, p.y)).collect()
+    };
+    let mut m = Marks::default();
+    m.begin(Tool::Pen, STYLE, start);
+    m.update_in(viewport, middle, false);
+    m.update_in(viewport, last, false);
+    let freehand = points(&m);
+    assert!(freehand.len() > 2);
+    m.shift_changed(viewport, last, true);
+    assert_eq!(points(&m), [start, (45, 0)]);
+    // Deliberately use a distinct coordinate: a modifier is not new ink.
+    m.shift_changed(viewport, (60, 15), false);
+    assert_eq!(points(&m), freehand);
+    assert!(!m.can_undo());
+    m.shift_changed(viewport, last, true);
+    m.finish();
+    assert_eq!(points(&m), [start, (45, 0)]);
+    assert!(m.can_undo());
+    m.undo();
+    assert!(!m.can_undo() && m.can_redo());
+    m.redo();
+    assert_eq!(points(&m), [start, (45, 0)]);
+
+    // Modifier transitions cannot perform an eraser sweep either.
+    m.begin(Tool::Eraser, STYLE, (80, 40));
+    m.shift_changed(viewport, (25, 20), true);
+    m.finish();
+    assert_eq!(points(&m), [start, (45, 0)]);
+}
+
+#[test]
 fn smoothed_path_stays_in_bounds_and_preserves_tip() {
     let mut m = Marks::default();
     m.begin(Tool::Pen, STYLE, (-20, 3));

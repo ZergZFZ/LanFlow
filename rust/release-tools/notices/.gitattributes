@@ -1,0 +1,2 @@
+# This directory holds hashed upstream bytes, not locally normalized prose.
+upstream/**/*.txt -text

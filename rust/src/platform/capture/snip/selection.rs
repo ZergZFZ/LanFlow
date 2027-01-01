@@ -74,14 +74,19 @@ impl Rect {
         let x = Axis::drag(self.x, self.w, sx, dx, bounds.x, bounds.w);
         let y = Axis::drag(self.y, self.h, sy, dy, bounds.y, bounds.h);
         let (w, h) = if shift {
-            // A corner follows the larger relative change; a side drives only
-            // its own axis. Limit the *common* scale before rounding to pixels.
+            // A corner follows the larger relative change from the original
+            // (in either direction); a side drives only its own axis. Compare
+            // the changes as exact ratios and then limit the common scale.
             let scale_x = x.size as f64 / self.w as f64;
             let scale_y = y.size as f64 / self.h as f64;
+            let change_x = i64::from((x.size - self.w).abs()) * i64::from(self.h);
+            let change_y = i64::from((y.size - self.h).abs()) * i64::from(self.w);
             let scale = match (sx, sy) {
                 (0, _) => scale_y,
                 (_, 0) => scale_x,
-                _ => scale_x.max(scale_y),
+                _ if change_x > change_y => scale_x,
+                _ if change_y > change_x => scale_y,
+                _ => scale_x.max(scale_y), // Prefer expansion when tied.
             }
             .min(x.room as f64 / self.w as f64)
             .min(y.room as f64 / self.h as f64);
@@ -444,6 +449,47 @@ mod tests {
         s.press((40, 20), 5);
         s.update(bounds, (39, 30), true);
         assert_eq!(s.rect, Some(Rect::new(30, 30, 20, 10)));
+    }
+
+    #[test]
+    fn shift_corner_can_shrink_on_one_axis_and_recover_without_moving() {
+        let bounds = Rect::new(-30, -30, 160, 130);
+        let rect = Rect::new(20, 20, 40, 20);
+        for (start, horizontal, vertical, inward_x, inward_y) in [
+            ((59, 39), (49, 39), (59, 29), (20, 20), (20, 20)), // SE
+            ((20, 39), (30, 39), (20, 29), (30, 20), (40, 20)), // SW
+            ((59, 20), (49, 20), (59, 30), (20, 25), (20, 30)), // NE
+            ((20, 20), (30, 20), (20, 30), (30, 25), (40, 30)), // NW
+        ] {
+            let mut s = selected(rect);
+            s.press(start, 5);
+            s.update(bounds, horizontal, true);
+            assert_eq!(s.rect, Some(Rect::new(inward_x.0, inward_x.1, 30, 15)));
+            s.update(bounds, vertical, true);
+            assert_eq!(s.rect, Some(Rect::new(inward_y.0, inward_y.1, 20, 10)));
+            s.update(bounds, vertical, false);
+            assert_eq!(s.rect, Some(Rect::new(20, inward_y.1, 40, 10)));
+            s.update(bounds, start, true);
+            assert_eq!(s.rect, Some(rect));
+        }
+    }
+
+    #[test]
+    fn shift_corner_handles_mixed_directions_and_can_flip_past_the_anchor() {
+        let bounds = Rect::new(-10, -10, 100, 90);
+        let rect = Rect::new(20, 20, 40, 20);
+        let mut s = selected(rect);
+        s.press((59, 39), 5);
+        s.update(bounds, (69, 29), true); // -50% beats +25%.
+        assert_eq!(s.rect, Some(Rect::new(20, 20, 20, 10)));
+        s.update(bounds, (69, 34), true); // +25% wins the tie.
+        assert_eq!(s.rect, Some(Rect::new(20, 20, 50, 25)));
+        s.update(bounds, (1, 39), true); // Flip horizontally across the fixed corner.
+        assert_eq!(s.rect, Some(Rect::new(1, 20, 20, 10)));
+        s.update(bounds, (1, 11), true); // Now both axes are flipped.
+        assert_eq!(s.rect, Some(Rect::new(1, 11, 20, 10)));
+        s.cancel();
+        assert_eq!(s.ready(), Some(rect));
     }
 
     #[test]

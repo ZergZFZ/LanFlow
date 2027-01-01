@@ -3,6 +3,8 @@
 #![cfg(windows)]
 
 mod profile;
+mod restore;
+mod startup_hint;
 
 use std::{
     env,
@@ -31,8 +33,22 @@ pub struct Store {
 }
 
 impl Store {
+    /// Determine the current process's write boundary without opening either profile.
+    pub fn is_low_integrity() -> Result<bool, String> {
+        profile::is_low_integrity()
+    }
+
+    pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf, String> {
+        profile::known_folder(id)
+    }
+
     pub fn open() -> Result<(Self, Option<Vec<u8>>), String> {
         profile::Profile::current()?.open(DOCUMENT)
+    }
+
+    /// The active destination, not a legacy seed or a path found by scanning.
+    pub fn current_workspace_path() -> Result<PathBuf, String> {
+        Ok(profile::Profile::current()?.directory().join(DOCUMENT))
     }
 
     pub fn open_preferences() -> Result<(Self, Option<Vec<u8>>), String> {
@@ -71,20 +87,31 @@ impl Store {
     }
 
     pub fn save(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.save_document(bytes, None).map(|_| ())
+    }
+
+    fn save_document(&mut self, bytes: &[u8], preserve: Option<PreserveOriginal>) -> Result<Option<PathBuf>, String> {
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
             return Err("Rust 工作区不能为空或超过 16 MiB".into());
         }
         let mut stage = "创建数据目录";
-        self.commit(bytes, &mut stage).map_err(|error| {
+        let mut backup = None;
+        self.commit(bytes, preserve, &mut stage, &mut backup).map_err(|error| {
             let what = if self.document == PREFERENCES { "设置" } else { "工作区" };
-            format!("保存{what}失败 · {stage}：{error}（{}）", self.root.join(self.document).display())
+            let mut message = format!("保存{what}失败 · {stage}：{error}（{}）", self.root.join(self.document).display());
+            if let Some(path) = &backup {
+                message.push_str(&format!("。恢复前副本已保留：{}", path.display()));
+            }
+            message
         })?;
         self.seed_dir = None;
         self.expected = Some(bytes.to_vec());
-        Ok(())
+        Ok(backup)
     }
 
-    fn commit(&self, bytes: &[u8], stage: &mut &'static str) -> io::Result<()> {
+    fn commit(&self, bytes: &[u8], preserve: Option<PreserveOriginal>, stage: &mut &'static str,
+        backup: &mut Option<PathBuf>,
+    ) -> io::Result<()> {
         if self.expected.is_none() {
             match fs::create_dir(&self.root) {
                 Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
@@ -102,47 +129,79 @@ impl Store {
         check_regular(&lock)?;
 
         *stage = "创建临时文件";
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let (temp, mut file) = loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let temp = self.root.join(format!(".workspace-{}-{id}.tmp", std::process::id()));
-            match OpenOptions::new().write(true).create_new(true).share_mode(0).open(&temp) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                result => break (temp, result?),
-            }
-        };
-        let result = (|| {
-            *stage = "写入临时文件";
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
+        let mut staged = StagedFile::create(&self.root)?;
+        *stage = "写入临时文件";
+        staged.write_and_sync(bytes)?;
 
-            // Check under the same cross-process lock as the rename. Compare
-            // exact bytes, including absence; size and timestamps can collide.
-            *stage = "核对原件";
-            if read_document(&self.root, self.document)? != self.expected {
-                return Err(io::Error::other("文件已被其他程序修改，请重新加载后再保存"));
-            }
-            let target = self.root.join(self.document);
-            let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-            let from = wide(&temp);
-            let to = wide(&target);
-            let mut flags = MOVEFILE_WRITE_THROUGH;
-            if self.expected.is_some() {
-                flags |= MOVEFILE_REPLACE_EXISTING;
-            }
-            // Both names are in the same directory; never fall back to copying.
-            *stage = "原子替换文件";
-            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            // Only this attempt's successfully create_new'd file is ours.
-            let _ = fs::remove_file(temp);
+        // Compare exact bytes (including absence) under the same cross-process
+        // lock. Hold an original without write/delete sharing through backup I/O.
+        *stage = "核对原件";
+        let original = open_document_file(&self.root, self.document)?;
+        let bytes = original.as_ref().map(read_document_bytes).transpose()?;
+        if bytes != self.expected {
+            return Err(io::Error::other("文件已被其他程序修改，请重新加载后再保存"));
         }
-        result
+        if let (Some(preserve), Some(bytes)) = (preserve, bytes.as_deref()) {
+            *stage = "保留恢复前副本";
+            *backup = Some(preserve(&self.root, bytes)?);
+        }
+        // Replace requires the original handle to be closed. The shared app
+        // lock remains held; Windows rename is not a CAS against outside writers.
+        let target = self.root.join(self.document);
+        drop(original);
+        *stage = "原子替换文件";
+        staged.publish(&target, self.expected.is_some())
+    }
+}
+
+type PreserveOriginal = fn(&Path, &[u8]) -> io::Result<PathBuf>;
+
+struct StagedFile {
+    path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl StagedFile {
+    fn create(root: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(".workspace-{}-{id}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).share_mode(0).open(&path) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                result => return Ok(Self { path: Some(path), file: Some(result?) }),
+            }
+        }
+    }
+
+    fn write_and_sync(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().expect("staged file has not been published");
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn publish(&mut self, target: &Path, replace: bool) -> io::Result<()> {
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let from = wide(self.path.as_deref().expect("staged path has not been published"));
+        let to = wide(target);
+        let mut flags = MOVEFILE_WRITE_THROUGH;
+        if replace { flags |= MOVEFILE_REPLACE_EXISTING; }
+        // Close only immediately before same-directory rename. Never copy across volumes.
+        drop(self.file.take());
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.path = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -166,6 +225,10 @@ fn check_regular(file: &File) -> io::Result<()> {
 }
 
 fn read_document(root: &Path, document: &str) -> io::Result<Option<Vec<u8>>> {
+    open_document_file(root, document)?.as_ref().map(read_document_bytes).transpose()
+}
+
+fn open_document_file(root: &Path, document: &str) -> io::Result<Option<File>> {
     let file = match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join(document)) {
         Ok(file) => file,
@@ -173,12 +236,16 @@ fn read_document(root: &Path, document: &str) -> io::Result<Option<Vec<u8>>> {
         Err(error) => return Err(error),
     };
     check_regular(&file)?;
+    Ok(Some(file))
+}
+
+fn read_document_bytes(file: &File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Rust 工作区超过 16 MiB"));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 #[cfg(test)]

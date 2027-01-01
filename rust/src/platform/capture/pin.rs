@@ -25,8 +25,8 @@ use windows_sys::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::{
-                GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_C, VK_CONTROL,
-                VK_ESCAPE, VK_H, VK_NUMPAD0, VK_R, VK_SHIFT, VK_V,
+                 GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_0, VK_APPS, VK_C, VK_CONTROL,
+                 VK_ESCAPE, VK_F10, VK_H, VK_MENU, VK_NUMPAD0, VK_R, VK_SHIFT, VK_V,
             },
             WindowsAndMessaging::*,
         },
@@ -115,6 +115,23 @@ fn shortcut(key: u16, ctrl: bool, shift: bool) -> Option<Command> {
     }
 }
 
+fn menu_key(key: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+    !ctrl && !alt && matches!((key, shift), (VK_APPS, false) | (VK_F10, true))
+}
+
+#[derive(Default)]
+struct MenuGate(Cell<bool>);
+
+impl MenuGate {
+    fn run(&self, open: impl FnOnce()) {
+        if self.0.replace(true) { return; }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> { fn drop(&mut self) { self.0.set(false); } }
+        let _reset = Reset(&self.0);
+        open();
+    }
+}
+
 struct Pin {
     image: RefCell<Arc<RgbaImage>>,
     zoom: Cell<f64>,
@@ -122,6 +139,8 @@ struct Pin {
     opacity: Cell<u8>, // tenths
     opacity_wheel: Cell<i32>,
     drag: Cell<Option<(i32, i32)>>,
+    menu_gate: MenuGate,
+    menu_key_down: Cell<Option<u16>>,
 }
 
 impl Pin {
@@ -133,6 +152,8 @@ impl Pin {
             opacity: Cell::new(10),
             opacity_wheel: Cell::new(0),
             drag: Cell::new(None),
+            menu_gate: MenuGate::default(),
+            menu_key_down: Cell::new(None),
         }
     }
 
@@ -330,6 +351,10 @@ impl Pin {
     }
 
     fn menu(&self, hwnd: HWND, cursor: POINT) {
+        self.menu_gate.run(|| self.show_menu(hwnd, cursor));
+    }
+
+    fn show_menu(&self, hwnd: HWND, cursor: POINT) {
         let items = [
             (Some(Command::Copy), w!("复制图片\tCtrl+C")),
             (None, null()),
@@ -420,10 +445,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     pin.menu(hwnd, point);
                 }
             }
+            WM_CONTEXTMENU => {
+                // Pointer menus are handled by WM_RBUTTONUP above; only the
+                // keyboard sentinel is accepted here to avoid a second popup.
+                if lp == -1 && let Some(point) = keyboard_menu_point(hwnd) { pin.menu(hwnd, point); }
+            }
             WM_LBUTTONDBLCLK | WM_CLOSE => { DestroyWindow(hwnd); }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                let alt = GetKeyState(VK_MENU as i32) < 0;
+                if menu_key(wp as u16, ctrl, shift, alt) {
+                    // Consume both initial and repeated keydowns so DefWindowProc
+                    // cannot generate a duplicate WM_CONTEXTMENU for the shortcut.
+                    pin.menu_key_down.set(Some(wp as u16));
+                    if lp & (1 << 30) == 0 && let Some(point) = keyboard_menu_point(hwnd) { pin.menu(hwnd, point); }
+                    return 0;
+                }
+                if msg == WM_SYSKEYDOWN { return DefWindowProcW(hwnd, msg, wp, lp); }
                 let Some(command) = shortcut(wp as u16, ctrl, shift) else {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 };
@@ -431,6 +470,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if lp & (1 << 30) == 0 {
                     pin.execute(hwnd, command, None);
                 }
+            }
+            WM_KEYUP | WM_SYSKEYUP if pin.menu_key_down.get() == Some(wp as u16) => {
+                pin.menu_key_down.set(None);
+                return 0;
             }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -441,6 +484,25 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         0
     }
+}
+
+fn keyboard_menu_point(hwnd: HWND) -> Option<POINT> {
+    let hit = bounds(hwnd)?;
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
+        let work = (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork);
+        Some(menu_anchor(hit, work))
+    }
+}
+
+fn menu_anchor(rect: RECT, work: Option<RECT>) -> POINT {
+    let (mut point, _, _) = centered(rect, 0, 0);
+    if let Some(work) = work && work.left < work.right && work.top < work.bottom {
+        point.x = point.x.clamp(work.left, work.right - 1);
+        point.y = point.y.clamp(work.top, work.bottom - 1);
+    }
+    point
 }
 
 fn cursor() -> Option<POINT> {
@@ -584,6 +646,24 @@ mod tests {
                                  (VK_V, Transform::Vertical)] {
             assert_eq!(shortcut(key, false, false), Some(Command::Transform(transform)));
         }
+    }
+
+    #[test]
+    fn pin_menu_keyboard_shortcuts_anchor_on_screen_and_reject_reentry() {
+        assert!(menu_key(VK_APPS, false, false, false));
+        assert!(menu_key(VK_F10, false, true, false));
+        assert!(!menu_key(VK_F10, false, false, false));
+        assert!(!menu_key(VK_F10, true, true, false));
+        assert!(!menu_key(VK_APPS, false, false, true));
+        let rect = RECT { left: -2000, top: 0, right: -1900, bottom: 100 };
+        let work = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let anchor = menu_anchor(rect, Some(work));
+        assert_eq!((anchor.x,anchor.y),(-1920,50));
+        let gate = MenuGate::default();
+        let calls = Cell::new(0);
+        gate.run(|| { calls.set(1); gate.run(|| panic!("duplicate menu")); });
+        gate.run(|| calls.set(calls.get()+1));
+        assert_eq!(calls.get(),2);
     }
 
     #[test]

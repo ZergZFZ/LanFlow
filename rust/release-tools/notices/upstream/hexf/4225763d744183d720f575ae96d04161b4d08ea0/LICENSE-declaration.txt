@@ -1,0 +1,2 @@
+repository = "https://github.com/lifthrasiir/hexf"
+license = "CC0-1.0"
