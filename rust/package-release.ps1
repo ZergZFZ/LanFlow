@@ -3,7 +3,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidatePattern('^3\.0\.0(?:-(?:beta|rc)\.[1-9][0-9]*)?\z')][string]$Version,
+    [Parameter(Mandatory)][ValidatePattern('\A3\.(?:0\.[1-9][0-9]*|[1-9][0-9]*\.(?:0|[1-9][0-9]*))(?:-(?:beta|rc)\.[1-9][0-9]*)?\z')][string]$Version,
     [string]$CargoPath,
     [string]$RustcPath,
     [switch]$ReuseTargetCache
@@ -12,6 +12,15 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows) { throw 'This script packages Windows only.' }
 . (Join-Path $PSScriptRoot 'release-tools/Bundle.ps1')
+
+function Get-ReleaseApplication([string]$Name) {
+    # Follow the caller's trusted PATH order; never concatenate multiple matches.
+    $command = Get-Command $Name -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if ([string]::IsNullOrWhiteSpace($command.Source) -or ![IO.Path]::IsPathFullyQualified($command.Source)) {
+        throw "Cannot resolve an installed $Name on PATH."
+    }
+    $command.Source
+}
 
 function Get-SourceHead([string]$Path) {
     $sha = & git --no-optional-locks -C $Path rev-parse HEAD
@@ -34,6 +43,16 @@ $root = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $output = Join-Path $root 'artifacts/rust'
 $destination = Join-Path $output $Version
 if (Test-Path -LiteralPath $destination) { throw "Release destination already exists: $destination" }
+$python = Get-ReleaseApplication 'python.exe'
+if ($env:LOCALAPPDATA -and
+    $python.StartsWith((Join-Path $env:LOCALAPPDATA 'Microsoft/WindowsApps') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The first python.exe on PATH is a WindowsApps execution alias. Use a trusted installed Python 3.9+ earlier on PATH for this session; nothing was installed.'
+}
+$pythonItem = Get-Item -LiteralPath $python -Force
+Assert-ReleaseRegularItem $pythonItem
+if ($pythonItem.PSIsContainer -or !$pythonItem.Length) { throw 'Expected an existing Python executable on trusted PATH.' }
+& $python -I -B -c 'import sys; sys.exit(not (sys.version_info >= (3, 9)))'
+if ($LASTEXITCODE -ne 0) { throw 'The release verifier requires an already installed Python 3.9+ executable on trusted PATH.' }
 foreach ($directory in @($root, (Join-Path $root 'artifacts'), $output)) {
     Assert-ReleaseRegularItem ([IO.Directory]::CreateDirectory($directory))
 }
@@ -44,8 +63,8 @@ if ([bool]$CargoPath -ne [bool]$RustcPath) { throw 'Pass -CargoPath and -RustcPa
 Push-Location $PSScriptRoot
 try {
     if (!$CargoPath) {
-        $CargoPath = (Get-Command cargo.exe -CommandType Application).Source
-        $RustcPath = (Get-Command rustc.exe -CommandType Application).Source
+        $CargoPath = Get-ReleaseApplication 'cargo.exe'
+        $RustcPath = Get-ReleaseApplication 'rustc.exe'
     }
     foreach ($program in @('CargoPath', 'RustcPath')) {
         $value = [IO.Path]::GetFullPath((Get-Variable $program -ValueOnly), $PSScriptRoot)
@@ -73,11 +92,12 @@ $evidence = Join-Path $stage 'evidence'
 $snapshot = Join-Path $evidence 'source'
 $snapshotRust = Join-Path $snapshot 'rust'
 $payload = Join-Path $temp 'payload'
+$disclosure = Join-Path $temp 'disclosure.bin'
 $targetDir = if ($ReuseTargetCache) { Join-Path $PSScriptRoot 'target' } else { Join-Path $temp 'target' }
 $previous = @{}
 $environment = @{
     CARGO_NET_OFFLINE = 'true'; CARGO_TARGET_DIR = $targetDir; RUSTC = $RustcPath;
-    CARGO_BUILD_TARGET = $null; RUSTC_WRAPPER = $null; RUSTC_WORKSPACE_WRAPPER = $null
+    CARGO_BUILD_TARGET = $null; RUSTC_WRAPPER = $null; RUSTC_WORKSPACE_WRAPPER = $null; FLICKD_RELEASE_DISCLOSURE = $null
 }
 try {
     foreach ($dir in @($payload, $snapshot, $targetDir)) {
@@ -116,6 +136,16 @@ try {
             throw "Requested version '$Version' does not match the frozen Cargo package."
         }
         if ([IO.Path]::GetFullPath($metadata.target_directory) -ne $targetDir) { throw 'Cargo resolved an unexpected target directory.' }
+        [IO.File]::Copy((Join-Path $snapshot 'LICENSE'), (Join-Path $payload 'LICENSE'), $false)
+        foreach ($file in @('README.md', 'WINSHUN-NOTICE.txt', 'RELEASE-NOTES.md')) {
+            [IO.File]::Copy((Join-Path $snapshotRust $file), (Join-Path $payload $file), $false)
+        }
+        & (Join-Path $snapshotRust 'release-tools/Notices.ps1') -Metadata $metadata -StageDirectory $payload -TargetTriple $triple
+        & (Join-Path $snapshotRust 'release-tools/Embed.ps1') -Documents $payload -Archive $disclosure
+        $archiveInfo = Get-Item -LiteralPath $disclosure
+        $disclosureHash = Get-ReleaseHash $disclosure
+        $inventoryHash = Get-ReleaseHash (Join-Path $payload 'THIRD-PARTY.txt')
+        Set-ReleaseProcessEnvironment FLICKD_RELEASE_DISCLOSURE $disclosure
         $log = Join-Path $evidence 'cargo-build.log'
         $artifacts = [Collections.Generic.List[string]]::new()
         & $CargoPath @buildArgs 2>&1 | ForEach-Object {
@@ -136,33 +166,25 @@ try {
     }
 
     Assert-ReleaseSourceManifest $snapshot $expectedInputs -Exact
-    $exe = Join-Path $payload 'FlickD.exe'
+    $exeName = "FlickD-Rust-$Version-win-x64.exe"
+    $exe = Join-Path $stage $exeName
+    $built = Get-Item -LiteralPath $builtExe
+    Assert-ReleaseRegularItem $built
+    if ($built.PSIsContainer -or $built.Length -le 0 -or $built.Length -gt 128MB) {
+        throw 'Release EXE is empty, is not a regular file, or exceeds the 128 MiB updater limit.'
+    }
     $builtHash = Get-ReleaseHash $builtExe
     [IO.File]::Copy($builtExe, $exe, $false)
     Assert-ReleasePe $exe $Version
-    $required = @('FlickD.exe', 'LICENSE', 'README.md', 'WINSHUN-NOTICE.txt', 'THIRD-PARTY.txt')
-    [IO.File]::Copy((Join-Path $snapshot 'LICENSE'), (Join-Path $payload 'LICENSE'), $false)
-    foreach ($file in @('README.md', 'WINSHUN-NOTICE.txt', 'RELEASE-NOTES.md')) {
-        $inputPath = Join-Path $snapshotRust $file
-        if (Test-Path -LiteralPath $inputPath -PathType Leaf) {
-            [IO.File]::Copy($inputPath, (Join-Path $payload $file), $false)
-            if ($file -eq 'RELEASE-NOTES.md') { $required += $file }
-        }
-    }
-    & (Join-Path $snapshotRust 'release-tools/Notices.ps1') -Metadata $metadata -StageDirectory $payload -TargetTriple $triple
-
-    $zipName = "FlickD-Rust-$Version-win-x64.zip"
-    $zip = Join-Path $stage $zipName
-    $exeHash = New-VerifiedReleaseZip $payload $zip $required
-    if ($exeHash -cne $builtHash -or $builtHash -cne (Get-ReleaseHash $builtExe)) { throw 'Built and archived EXE hashes differ.' }
-    $zipHash = Get-ReleaseHash $zip
+    $exeHash = Get-ReleaseHash $exe
+    if ($exeHash -cne $builtHash -or $builtHash -cne (Get-ReleaseHash $builtExe)) { throw 'Built and staged EXE hashes differ.' }
     $manifestHash = Get-ReleaseHash $manifest
-    [IO.File]::WriteAllText("$zip.sha256", "$zipHash  $zipName`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText("$zip.exe.sha256", "$exeHash  FlickD.exe`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText("$exe.sha256", "$exeHash  $exeName`n", [Text.Encoding]::ASCII)
     [ordered]@{
-        schemaVersion = 1; version = $Version; target = $triple; gitHead = $gitHead;
+        schemaVersion = 2; version = $Version; target = $triple; gitHead = $gitHead;
         sourceKind = 'working-tree-snapshot'; sourceManifestSha256 = $manifestHash;
-        zipSha256 = $zipHash; exeSha256 = $exeHash; rustc = $rustInfo; cargo = $cargoInfo;
+        exeSha256 = $exeHash; disclosureSha256 = $disclosureHash; disclosureBytes = $archiveInfo.Length;
+        inventorySha256 = $inventoryHash; rustc = $rustInfo; cargo = $cargoInfo;
         metadataArgs = $metadataArgs; buildArgs = $buildArgs; buildExitCode = 0;
         reusedTargetCache = [bool]$ReuseTargetCache; powerShell = $PSVersionTable.PSVersion.ToString();
         windowsVersion = [Environment]::OSVersion.Version.ToString();
@@ -170,14 +192,17 @@ try {
         packagedUtc = [DateTimeOffset]::UtcNow.ToString('o')
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'build.json') -Encoding utf8
 
+    # Independently read the PE resource and verify each entry without running the executable.
+    & $python -I -B (Join-Path $snapshotRust 'verify-release.py') $stage --version $Version
+    if ($LASTEXITCODE) { throw 'Independent staged release verification failed.' }
     Assert-ReleaseSourceManifest $snapshot $expectedInputs -Exact
     Assert-ReleaseSourceManifest $root $expectedInputs
     if ((Get-SourceHead $root) -cne $gitHead) { throw 'Source worktree HEAD changed during packaging.' }
-    if ((Get-ReleaseHash $manifest) -cne $manifestHash -or (Get-ReleaseHash $zip) -cne $zipHash) {
-        throw 'Release ZIP or input manifest changed after verification.'
+    if ((Get-ReleaseHash $manifest) -cne $manifestHash -or (Get-ReleaseHash $exe) -cne $exeHash) {
+        throw 'Release EXE or input manifest changed after verification.'
     }
     Move-VerifiedReleaseDirectory $stage $destination
-    Write-Output (Join-Path $destination $zipName)
+    Write-Output (Join-Path $destination $exeName)
 } finally {
     foreach ($key in $previous.Keys) { Set-ReleaseProcessEnvironment $key $previous[$key] }
     # The only recursive cleanup is the exact private directory created above.

@@ -1,4 +1,5 @@
 //! A settings session owns its draft and controls. Only Save hands values to Launcher.
+mod about;
 mod movement;
 mod pages;
 mod shortcut;
@@ -18,7 +19,7 @@ use gpui_component::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { General, Hotkey, Appearance, Layout, Data }
+enum Page { General, Hotkey, Appearance, Layout, Data, About }
 
 #[derive(Clone, Copy)]
 struct Scale {
@@ -93,18 +94,20 @@ mod tests {
     }
 }
 
-const PAGES: [(Page, &str, &str); 5] = [
+const PAGES: [(Page, &str, &str); 6] = [
     (Page::General, "常规", "\u{e713}"),
     (Page::Hotkey, "快捷键", "\u{e765}"),
     (Page::Appearance, "外观", "\u{e790}"),
     (Page::Layout, "布局", "\u{e80a}"),
     (Page::Data, "数据", "\u{e896}"),
+    (Page::About, "关于与更新", "\u{e946}"),
 ];
 
 pub struct Settings {
     owner: AnyWindowHandle,
     window: AnyWindowHandle,
     page: Page,
+    about: about::About,
     draft: Prefs,
     startup: bool,
     hotkey: Entity<InputState>,
@@ -178,13 +181,18 @@ impl Settings {
             .into_iter().any(|focus| focus.is_focused(win)) {
             self.focus.focus(win);
         }
+        if self.page == Page::About && page != self.page {
+            self.about.leave_page();
+        }
         self.recording = None;
         self.page = page;
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     fn composing(&self, win: &mut Window, cx: &mut Context<Launcher>) -> bool {
-        [&self.hotkey, &self.capture_hotkey].into_iter().any(|field|
+        [&self.hotkey, &self.capture_hotkey].into_iter()
+            .chain((self.page == Page::About).then_some(self.about.filter()))
+            .any(|field|
             field.update(cx, |input, cx| input.marked_text_range(win, cx).is_some()))
     }
 
@@ -216,7 +224,10 @@ impl Settings {
 }
 
 impl Launcher {
-    fn settings_busy(&self) -> bool { settings_busy(self.saving, self.capture_busy) }
+    fn settings_busy(&self) -> bool {
+        settings_busy(self.saving, self.capture_busy) || self.update_installing()
+            || self.settings.as_ref().is_some_and(|s| s.about.writing_export())
+    }
 
     fn init_settings(&mut self, owner: AnyWindowHandle, movement: Movement, win: &mut Window, cx: &mut Context<Self>) {
         self.settings_opening = false;
@@ -230,6 +241,7 @@ impl Launcher {
         let icon_size = cx.new(|_| ICON_SIZE.state(draft.icon_size.into()));
         let sidebar_width = cx.new(|_| SIDEBAR_WIDTH.state(draft.sidebar_width));
         let opacity = cx.new(|_| OPACITY.state(draft.opacity.into()));
+        let about = about::About::new(win, cx);
         let slider_changed = |this: &mut Self, _: Entity<SliderState>, _: &SliderEvent, cx: &mut Context<Self>| {
             if this.settings_busy() || this.settings.is_none() { return; }
             this.message.clear();
@@ -260,7 +272,7 @@ impl Launcher {
         let focus = cx.focus_handle();
         focus.focus(win);
         self.settings = Some(Settings {
-            page: Page::General, draft, startup: self.startup, hotkey, capture_hotkey,
+            page: Page::General, about, draft, startup: self.startup, hotkey, capture_hotkey,
             recording: None, record_error: None, record_focus,
             icon_size, icon_size_focus: cx.focus_handle().tab_stop(true),
             sidebar_width, sidebar_width_focus: cx.focus_handle().tab_stop(true),
@@ -276,7 +288,7 @@ impl Launcher {
     fn reset_settings_draft(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         if self.settings_busy() { return; }
         let Some(s) = &mut self.settings else { return; };
-        if s.composing(win, cx) { return; }
+        if s.page == Page::About || s.composing(win, cx) { return; }
         s.recording = None;
         s.record_error = None;
         let material = window::preview_material_key(&s.draft);
@@ -302,7 +314,7 @@ impl Launcher {
         if self.settings_busy() || !self.can_configure() { return; }
         self.stop_recording(None, cx);
         let Some(s) = &self.settings else { return; };
-        if s.composing(win, cx) { return; }
+        if s.page == Page::About || s.composing(win, cx) { return; }
         if s.shortcut_errors(cx).iter().any(Option::is_some) { return; }
         self.message.clear();
         let (values, startup) = (s.values(cx), s.startup);
@@ -350,6 +362,7 @@ impl Launcher {
             Page::Appearance => ui.appearance(self.panel_backdrop()),
             Page::Layout => ui.layout(),
             Page::Data => div().child(transfer.unwrap()),
+            Page::About => ui.about(self),
         };
         let main = div().min_w_0().flex_1().h_full().flex().flex_col()
             .child(ui.header())
@@ -357,7 +370,7 @@ impl Launcher {
                 .child(div().id("settings-scroll").size_full().overflow_y_scroll().track_scroll(&s.scroll)
                     .child(body.px_4().pb_4()))
                 .child(Scrollbar::vertical(&s.scroll)))
-            .when(!self.saving && !self.message.is_empty(), |el| el.child(
+            .when(s.page != Page::About && !self.saving && !self.message.is_empty(), |el| el.child(
                 div().id("settings-error").flex_none().max_h(rems(4.)).overflow_y_scroll()
                     .mx_4().mb_2().px_3().py_2().rounded(cx.theme().radius).text_xs()
                     .line_height(rems(1.125)).bg(Hsla::from(c.danger).opacity(0.08))
@@ -375,6 +388,7 @@ impl Launcher {
                 if let Some(s) = &this.settings && s.composing(win, cx) { return; }
                 cx.stop_propagation();
                 if this.stop_recording(None, cx) { return; }
+                if this.back_about(win, cx) { return; }
                 this.close_settings(win, cx);
             }))
             .on_action(|_: &input::Escape, _, cx| cx.stop_propagation())
@@ -384,6 +398,10 @@ impl Launcher {
             .on_action(cx.listener(|this, _: &input::OutdentInline, win, cx| {
                 if let Some(s) = &this.settings && !this.settings_busy() { s.tab(true, win, cx); }
             }))
+            .capture_action(cx.listener(|this, _: &input::MovePageUp, win, cx| this.about_scroll("pageup", win, cx)))
+            .capture_action(cx.listener(|this, _: &input::MovePageDown, win, cx| this.about_scroll("pagedown", win, cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveHome, win, cx| this.about_scroll("home", win, cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveEnd, win, cx| this.about_scroll("end", win, cx)))
             .child(ui.rail(rail_inset)).child(main)
             .into_any_element()
     }
@@ -436,9 +454,9 @@ impl Ui<'_, '_> {
             .child(self.drag_handle().flex().items_center().flex_none().h(rems(3.5)).px_3().text_lg()
                 .font_weight(FontWeight::SEMIBOLD).child("设置"))
             .children(nav).child(div().flex_1())
-            .child(self.button("settings-reset").mb_3().gap_2().justify_start().px_3().text_sm().text_color(c.soft)
+            .when(self.s.page != Page::About, |nav| nav.child(self.button("settings-reset").mb_3().gap_2().justify_start().px_3().text_sm().text_color(c.soft)
                 .child(glyph("\u{e777}", 16.)).child("恢复默认")
-                .on_click(self.cx.listener(|this, _, win, cx| this.reset_settings_draft(win, cx))))
+                .on_click(self.cx.listener(|this, _, win, cx| this.reset_settings_draft(win, cx)))))
     }
 
     fn header(&self) -> Div {
@@ -461,12 +479,12 @@ impl Ui<'_, '_> {
 
     fn footer(&self) -> Div {
         let c = self.c;
-        let data = self.s.page == Page::Data;
-        let close = command(if data { "data-close" } else { "settings-cancel" }, if data { "关闭设置" } else { "取消" },
+        let read_only = matches!(self.s.page, Page::Data | Page::About);
+        let close = command(if read_only { "data-close" } else { "settings-cancel" }, if read_only { "关闭设置" } else { "取消" },
             Tone::Outline, c, self.cx).tab_stop(true).inactive(self.busy).min_w_20()
             .on_click(self.cx.listener(|this, _, win, cx| this.close_settings(win, cx)));
         let footer = div().flex_none().h(rems(3.5)).flex().items_center().gap_2().px_4().border_t_1().border_color(c.line);
-        if data {
+        if read_only {
             return footer.justify_end().child(close);
         }
         let invalid = self.errors.iter().any(Option::is_some);

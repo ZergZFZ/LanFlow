@@ -2,6 +2,7 @@
 
 mod backup;
 mod clipping;
+mod disclosure;
 mod editor;
 mod import;
 mod launcher;
@@ -13,6 +14,7 @@ mod session;
 mod settings;
 mod transfer;
 mod ui;
+mod update;
 
 use session::Session;
 use gpui::{prelude::*, *};

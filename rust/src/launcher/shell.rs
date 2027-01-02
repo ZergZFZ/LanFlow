@@ -443,6 +443,7 @@ impl Launcher {
             cx.spawn_in(win, async move |this, cx| {
                 while let Ok(action) = events.recv().await {
                     if this.update_in(cx, |app, win, cx| match action {
+                        TrayAction::Quit if app.update_installing() => app.report_installing(cx),
                         TrayAction::Quit if !app.saving && !app.screenshot_save_pending() => cx.quit(),
                         TrayAction::Quit => { app.message = "正在保存，请稍后退出".into(); cx.notify(); }
                         TrayAction::Show if !app.capture_busy => app.show(false,win,cx),
@@ -545,7 +546,7 @@ impl Launcher {
             cx.spawn_in(win, async move |this, cx| {
                 while events.recv().await.is_ok() {
                     if this.update_in(cx, |app, win, cx| {
-                        if app.saving || app.capture_busy { return; }
+                        if app.saving || app.capture_busy || app.update_installing() { return; }
                         let capture = app.shell.capture_id == id;
                         if !capture && app.shell.panel_id != id { return; }
                         // RegisterHotKey consumes these chords before GPUI sees KeyDown.
@@ -554,7 +555,8 @@ impl Launcher {
                             cx.defer(move |cx| {
                                 let _ = dialog.update(cx, |_, win, cx| {
                                     let _ = view.update(cx, |app, cx| {
-                                        if app.settings_window() != Some(dialog)
+                                        // Installation can begin between receipt and deferred dispatch.
+                                        if app.update_installing() || app.settings_window() != Some(dialog)
                                             || app.record_registered_shortcut(capture, win, cx) { return; }
                                         if capture { app.capture_from_shortcut(win, cx); }
                                         else { app.raise_settings(cx); }
@@ -584,6 +586,7 @@ impl Launcher {
     // Run native moves outside update_in: WM_DPICHANGED and focus notifications
     // can synchronously reenter the GPUI window. Never synthesize Alt for focus.
     fn show(&mut self, settings: bool, win: &mut Window, cx: &mut Context<Self>) {
+        if self.update_installing() { return; }
         if self.settings.is_some() { self.raise_settings(cx); return; }
         if self.settings_opening { return; }
         if self.message == STARTUP_HINT { self.message.clear(); }
@@ -593,19 +596,20 @@ impl Launcher {
         let hwnd = self.shell.hwnd;
         let follow = self.prefs.follow_cursor && !self.has_modal();
         cx.spawn_in(win, async move |this, cx| {
-            if this.update_in(cx, |app,_,_| app.shell.revision == revision).ok() != Some(true) { return; }
+            if this.update_in(cx, |app,_,_| app.shell.revision == revision && !app.update_installing()).ok() != Some(true) { return; }
             let previous = unsafe { GetForegroundWindow() as isize };
             let mut active = desktop::show(hwnd, follow);
             if !active {
                 Timer::after(Duration::from_millis(50)).await;
-                let valid = this.update_in(cx, |app,_,_| app.shell.revision == revision && !app.capture_busy).ok() == Some(true);
+                let valid = this.update_in(cx, |app,_,_| app.shell.revision == revision
+                    && !app.capture_busy && !app.update_installing()).ok() == Some(true);
                 let front = unsafe { GetForegroundWindow() as isize };
                 if valid && (front == previous || front == hwnd || front == 0) {
                     active = desktop::focus_on_request(hwnd);
                 }
             }
             let _ = this.update_in(cx, |app,win,cx| {
-                if app.shell.revision != revision { return; }
+                if app.shell.revision != revision || app.update_installing() { return; }
                 if !app.has_modal() {
                     app.reveal.snap(0.);
                     if settings && app.can_configure() { app.open_settings(win,cx); }
@@ -647,6 +651,7 @@ impl Launcher {
     }
 
     pub fn should_close(&mut self, win: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.update_installing() { self.report_installing(cx); return false; }
         if self.settings.is_some() || self.settings_opening { self.raise_settings(cx); return false; }
         if self.saving || self.capture_busy { return false; }
         if self.shell.has_tray() && self.prefs.close_to_tray {
@@ -654,6 +659,11 @@ impl Launcher {
             return false;
         }
         true
+    }
+
+    fn report_installing(&mut self, cx: &mut Context<Self>) {
+        self.message = "正在应用更新，请等待完成后再退出。".into();
+        cx.notify();
     }
 
     fn appearance(&mut self, win: &mut Window, cx: &mut Context<Self>) {

@@ -288,10 +288,13 @@ impl Launcher {
     }
 
     pub(super) fn close_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.capture_busy || self.settings_window() != Some(win.window_handle()) { return; }
+        if self.settings_busy() || self.settings_window() != Some(win.window_handle()) { return; }
         if self.ocr_result.is_some() { self.close_ocr(win, cx); return; }
+        // Invalidate update work at the close request, not after the deferred
+        // owner callback. Checking/downloading never prevents closing settings.
+        if let Some(s) = &mut self.settings { s.about.close(); }
         self.with_settings_owner(cx, |app, main, cx| {
-            if app.saving { return; }
+            if app.saving || app.update_installing() { return; }
             app.finish_settings(main, cx);
             app.message.clear();
             app.focus(main, cx);

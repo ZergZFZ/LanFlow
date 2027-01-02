@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Read-only offline check: python -B verify-release.py DIR --version 3.0.0-rc.1."""
+"""Check the single-EXE release offline: python -B verify-release.py DIR --version 3.0.1.
+
+For 3.0.0 and its prereleases use their own frozen evidence/source/rust verifier.
+"""
 
 import argparse
 import hashlib
@@ -11,27 +14,34 @@ import stat
 import struct
 import sys
 from xml.etree import ElementTree as ET
-import zipfile
+import zlib
 
 
 TARGET = "x86_64-pc-windows-msvc"
 EXE = "FlickD.exe"
 DOCS = {"LICENSE": "LICENSE", "README.md": "rust/README.md",
-        "WINSHUN-NOTICE.txt": "rust/WINSHUN-NOTICE.txt"}
-RELEASE_NOTES = "RELEASE-NOTES.md"
+        "WINSHUN-NOTICE.txt": "rust/WINSHUN-NOTICE.txt", "RELEASE-NOTES.md": "rust/RELEASE-NOTES.md"}
 INPUTS = set(DOCS.values()) | {
     "native/FlickD.Desktop/Assets/FlickD.ico", "native/FlickD.Desktop/Assets/FlickD.png",
-    "rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs", "rust/package-release.ps1",
-    "rust/verify-release.py", "rust/release-tools/Bundle.ps1", "rust/release-tools/Notices.ps1",
+    "rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs", "rust/package-release.ps1", "rust/preview.rc",
+    "rust/verify-release.py", "rust/release-tools/Bundle.ps1", "rust/release-tools/Notices.ps1", "rust/release-tools/Embed.ps1",
 }
-RESOURCES = {"rust/preview.rc", "rust/release.rc"}
-OPTIONAL_INPUTS = RESOURCES | {"rust/app.manifest", "rust/" + RELEASE_NOTES}
 SOURCE_TREES = ("rust/src/", "rust/tests/", "rust/examples/")
 NOTICE_INPUT = r"rust/release-tools/notices/(?:Reviewed\.json|upstream/[^/]+/[^/]+/LICENSE[^/]*\.txt)"
 LICENSE_MEMBER = r"licenses/[^/]+-[0-9a-f]{16}/(?:[^/]+/)*[^/]+\.txt"
 INVENTORY_HEADER = ("package_id\tdeclared_license\tdeclared_license_file\tpackage_source\tupstream_repository\t"
                     "reviewed_vcs_revision\tcontext\tincoming_edge_kinds\trole\tfile\tsha256\torigin")
-MAX_PAYLOAD = 512 * 1024 * 1024
+MAX_PAYLOAD = 128 * 1024 * 1024  # Matches the in-app updater's asset limit.
+DISCLOSURE_ID = 301
+MAGIC = b"FDRDOC1\0"
+MAX_ARCHIVE = 16 * 1024 * 1024
+MAX_TOTAL = 32 * 1024 * 1024
+MAX_ENTRY = 2 * 1024 * 1024
+MAX_ENTRIES = 4096
+INDEX = "THIRD-PARTY.txt"
+REVIEWED = "rust/release-tools/notices/Reviewed.json"
+INPUTS.add(REVIEWED)
+SINGLE_EXE_VERSION = r"3\.(?:0\.[1-9][0-9]*|[1-9][0-9]*\.(?:0|[1-9][0-9]*))(?:-(?:beta|rc)\.[1-9][0-9]*)?"
 
 
 def require(ok, message):
@@ -110,11 +120,11 @@ def read_evidence(root):
         name, expected = row["path"], row["sha256"]
         require(safe_name(name) and name.casefold() not in folded, f"Unsafe or duplicate evidence input: {name!r}")
         require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected), f"Bad evidence hash: {name}")
-        require(name in INPUTS | OPTIONAL_INPUTS or re.fullmatch(NOTICE_INPUT, name) or
+        require(name in INPUTS or re.fullmatch(NOTICE_INPUT, name) or
                 name.startswith(SOURCE_TREES) and name.endswith(".rs"), f"Unexpected evidence input: {name}")
         hashes[name] = expected
         folded.add(name.casefold())
-    require(INPUTS <= hashes.keys() and RESOURCES & hashes.keys() and
+    require(INPUTS <= hashes.keys() and
             all(any(name.startswith(prefix) for name in hashes) for prefix in SOURCE_TREES),
             "Required evidence inputs are missing")
     source = root / "source"
@@ -129,10 +139,12 @@ def read_evidence(root):
     return meta, hashlib.sha256(manifest).hexdigest(), hashes
 
 
-def inventory_hashes(inventory):
+def inventory_hashes(inventory, reviewed, source):
     lines = inventory.decode("utf-8-sig").splitlines()
+    require(not re.search(r"(?i)(?:(?<![A-Z0-9])[A-Z]:[\\/]|file://|\\\\[^\\\r\n\t]+\\)",
+                          "\n".join(lines)), "Third-party index contains a local/absolute path")
     require(lines.count(INVENTORY_HEADER) == 1, "Missing or duplicate THIRD-PARTY inventory header")
-    hashes = {}
+    hashes, packages = {}, {}
     for line in lines[lines.index(INVENTORY_HEADER) + 1:]:
         if not line:
             continue
@@ -144,47 +156,61 @@ def inventory_hashes(inventory):
         package_hash = hashlib.sha256(package_id.encode("utf-8")).hexdigest()[:16]
         require(name.split("/")[1].endswith("-" + package_hash), f"Wrong THIRD-PARTY package ID for {name}")
         require(name not in hashes, f"Duplicate THIRD-PARTY license row: {name}")
+        package_dir, relative = name[len("licenses/"):].split("/", 1)
+        directory, files = packages.setdefault(package_id, (package_dir, {}))
+        require(directory == package_dir and relative not in files, f"Inconsistent THIRD-PARTY directory for {package_id}")
+        files[relative] = expected
         hashes[name] = expected
+    for package_id, (_, files) in packages.items():
+        for original in reviewed.get(package_id, {}).get("originals", []):
+            relative = original["path"]
+            frozen_hash = source.get("rust/release-tools/notices/" + relative)
+            require(frozen_hash and frozen_hash == original["sha256"] == files.get(relative),
+                    f"Reviewed license differs from frozen original: {package_id} {relative}")
     return hashes
 
 
-def read_zip(archive, source, exe_hash):
-    required = set(DOCS) | {EXE, "THIRD-PARTY.txt"}
-    seen, folded = set(), set()
-    total = 0
-    for entry in archive.infolist():
-        name = entry.orig_filename
-        mode = entry.external_attr >> 16
-        require(safe_name(name) and name == entry.filename and name.casefold() not in folded,
-                f"Unsafe or duplicate ZIP path: {name!r}")
-        require(not entry.is_dir() and not (entry.external_attr & (0x10 | 0x400))
-                and stat.S_IFMT(mode) in (0, stat.S_IFREG), f"Non-regular ZIP member: {name}")
-        require(name in required or name == RELEASE_NOTES or re.fullmatch(LICENSE_MEMBER, name),
-                f"Unexpected ZIP member: {name}")
-        total += entry.file_size
-        require(0 < entry.file_size and total <= MAX_PAYLOAD, f"Invalid ZIP payload size: {name}")
-        seen.add(name)
-        folded.add(name.casefold())
-    require(required <= seen and any(name.startswith("licenses/") for name in seen), "Required ZIP payload is missing")
-    if "rust/" + RELEASE_NOTES in source:
-        require(RELEASE_NOTES in seen, "Release notes are missing from the ZIP")
-    require(archive.getinfo("THIRD-PARTY.txt").file_size <= 32 * 1024 * 1024, "THIRD-PARTY inventory is too large")
-    license_hashes = inventory_hashes(archive.read("THIRD-PARTY.txt"))
-    require(license_hashes.keys() == {name for name in seen if name.startswith("licenses/")},
-            "THIRD-PARTY inventory differs from ZIP license paths")
-    for entry in archive.infolist():
-        # ZipExtFile validates CRC when read through EOF, whether or not it has a known hash.
-        with archive.open(entry) as stream:
-            actual = digest(stream)
-        name = entry.filename
-        if name == EXE:
-            require(actual == exe_hash, "Bundled EXE SHA-256 mismatch")
-        elif name in DOCS or name == RELEASE_NOTES:
-            source_name = DOCS.get(name, "rust/" + RELEASE_NOTES)
-            require(actual == source.get(source_name), f"ZIP document differs from evidence: {name}")
-        elif name in license_hashes:
-            require(actual == license_hashes[name], f"THIRD-PARTY license SHA-256 mismatch: {name}")
-    return archive.read(EXE), len(seen)
+def read_disclosure(archive, source, inventory_hash, reviewed):
+    required = set(DOCS) | {INDEX}
+    require(12 < len(archive) <= MAX_ARCHIVE and archive[:8] == MAGIC, "Invalid disclosure resource header")
+    count = struct.unpack_from("<I", archive, 8)[0]
+    require(len(required) < count <= MAX_ENTRIES, "Invalid number of disclosure entries")
+    pos, total, last = 12, 0, ""
+    hashes, folded = {}, set()
+    inventory = None
+    for _ in range(count):
+        require(pos + 42 <= len(archive), "Truncated disclosure record")
+        path_len, raw_len, packed_len, expected_hash = struct.unpack_from("<HII32s", archive, pos)
+        pos += 42
+        require(1 <= path_len <= 240 and 0 < raw_len <= MAX_ENTRY and packed_len > 0 and
+                pos + path_len + packed_len <= len(archive), "Invalid disclosure record lengths")
+        total += raw_len
+        require(total <= MAX_TOTAL, "Disclosure exceeds total uncompressed limit")
+        path = archive[pos:pos + path_len].decode("ascii")
+        pos += path_len
+        require(safe_name(path) and last < path and path.casefold() not in folded and
+                (path in required or re.fullmatch(LICENSE_MEMBER, path)), f"Unsafe or duplicate disclosure entry: {path!r}")
+        last = path
+        folded.add(path.casefold())
+        decoder = zlib.decompressobj(wbits=-15)
+        raw = decoder.decompress(archive[pos:pos + packed_len], raw_len + 1)
+        pos += packed_len
+        require(decoder.eof and not decoder.unconsumed_tail and not decoder.unused_data and len(raw) == raw_len,
+                f"Invalid or oversized disclosure stream: {path}")
+        raw.decode("utf-8")  # Original bytes must be renderable; never replace invalid sequences.
+        actual = hashlib.sha256(raw).digest()
+        require(actual == expected_hash, f"Disclosure record SHA-256 mismatch: {path}")
+        hashes[path] = actual.hex()
+        if path in DOCS:
+            require(hashes[path] == source.get(DOCS[path]), f"Embedded document differs from frozen input: {path}")
+        elif path == INDEX:
+            require(hashes[path] == inventory_hash, "Embedded THIRD-PARTY differs from build evidence")
+            inventory = inventory_hashes(raw, reviewed, source)
+    require(pos == len(archive) and required <= hashes.keys() and inventory, "Missing disclosure entries or trailing bytes")
+    require(inventory == {path: value for path, value in hashes.items() if path.startswith("licenses/")},
+            "Embedded notice files differ from the THIRD-PARTY paths or SHA-256 records")
+    return {"entries": count, "license_files": len(inventory), "uncompressed_bytes": total,
+            "resource_bytes": len(archive), "inventory_sha256": inventory_hash}
 
 
 class PE:
@@ -244,8 +270,10 @@ class PE:
             for ident, sub in table(root[kind] & 0x7FFFFFFF).items():
                 require(sub >> 31, "Invalid PE resource ID directory")
                 for lang, leaf in table(sub & 0x7FFFFFFF).items():
-                    require(leaf + 16 <= size, "Invalid PE resource leaf")
+                    require(not (leaf >> 31) and leaf + 16 <= size, "Invalid PE resource leaf")
                     address, length = self.unpack("II", base + leaf)
+                    if kind == 10 and ident == DISCLOSURE_ID:
+                        require(0 < length <= MAX_ARCHIVE, "Invalid PE disclosure resource size")
                     start = self.at(address, length)
                     rows.append((ident, lang, self.data[start:start + length]))
             return rows
@@ -311,10 +339,14 @@ def version_info(data, version):
             start = aligned(item[3])
         require(not any(data[start:end]), "Unexpected bytes in PE version padding")
 
+    major, minor, patch = map(int, version.split("-", 1)[0].split("."))
+    require(max(major, minor, patch) <= 0xffff, "Windows version part exceeds 16 bits")
+    file_version = f"{major}.{minor}.{patch}.0"
     key, fixed, start, end = block(0, len(data))
     require(key == "VS_VERSION_INFO" and len(fixed) == 52 and
-            struct.unpack_from("<IIII", fixed) == (0xFEEF04BD, 0x10000, 0x00030000, 0),
-            "Expected fixed FileVersion 3.0.0.0")
+            struct.unpack_from("<IIIIII", fixed) == (0xFEEF04BD, 0x10000, (major << 16) | minor,
+                                                       patch << 16, (major << 16) | minor, patch << 16),
+            f"Expected fixed FileVersion and ProductVersion {file_version}")
     tables = []
     for key, _, child, limit in children(start, end):
         if key != "StringFileInfo":
@@ -325,7 +357,8 @@ def version_info(data, version):
                 require(name not in values, f"Duplicate PE version key: {name}")
                 values[name] = raw.decode("utf-16-le").removesuffix("\0")
             tables.append(values)
-    for field, expected in {"ProductVersion": version, "FileVersion": "3.0.0.0", "OriginalFilename": EXE}.items():
+    for field, expected in {"ProductVersion": version, "FileVersion": file_version,
+                            "OriginalFilename": EXE, "FileDescription": "FlickD"}.items():
         actual = [table.get(field) for table in tables]
         require(actual and all(value == expected for value in actual), f"PE {field}: expected {expected!r}, found {actual!r}")
 
@@ -361,7 +394,7 @@ def manifest_info(data):
     return levels[0] if levels else "not explicitly requested (GPUI manifest); no UIAccess"
 
 
-def verify_pe(binary, version):
+def verify_pe(binary, version, source, metadata, reviewed):
     pe = PE(binary)
     find = pe.resources()
     icons = {(i, len(data)) for i, _, data in find(3)}
@@ -381,47 +414,61 @@ def verify_pe(binary, version):
     manifests = find(24)
     require(manifests and any(i == 1 for i, _, _ in manifests), "PE has no executable manifest")
     policy = sorted({manifest_info(data) for _, _, data in manifests})
+    resources = [data for ident, _, data in find(10) if ident == DISCLOSURE_ID]
+    require(len(resources) == 1, "Release EXE must have exactly one disclosure resource")
+    archive = resources[0]
+    archive_hash = hashlib.sha256(archive).hexdigest()
+    require(metadata.get("disclosureSha256") == archive_hash and metadata.get("disclosureBytes") == len(archive),
+            "PE disclosure resource differs from build evidence")
+    disclosure = read_disclosure(archive, source, metadata.get("inventorySha256"), reviewed)
     return {"machine": "x64", "subsystem": "GUI", "icon_groups": len(groups), "product_version": version,
-            "file_version": "3.0.0.0", "original_filename": EXE, "manifest_execution_level": policy,
-            "certificate_table": pe.certificate(), "import_dlls": pe.imports(1), "delay_import_dlls": pe.imports(13)}
+            "file_version": version.split("-", 1)[0] + ".0", "original_filename": EXE, "manifest_execution_level": policy,
+            "certificate_table": pe.certificate(), "import_dlls": pe.imports(1), "delay_import_dlls": pe.imports(13),
+            "disclosure": {"sha256": archive_hash, **disclosure}}
 
 
 def verify(directory, version):
+    require(re.fullmatch(SINGLE_EXE_VERSION, version), "Use the frozen verifier for earlier release versions")
     # Use abspath without resolving links, then check the existing chain top-down.
     directory = Path(os.path.abspath(directory))
     require(not directory.drive.startswith("\\\\"), "Expected a local release directory, not a UNC/device path")
     for path in (*reversed(directory.parents), directory):
         require(stat.S_ISDIR(ordinary(path)), f"Expected release directory: {path}")
-    name = f"FlickD-Rust-{version}-win-x64.zip"
-    require({p.name for p in directory.iterdir()} == {name, name + ".sha256", name + ".exe.sha256", "evidence"},
-            "Release directory must contain exactly the versioned ZIP, both checksums and evidence/")
-    zip_hash = sidecar(directory / (name + ".sha256"), name)
-    exe_hash = sidecar(directory / (name + ".exe.sha256"), EXE)
-    require(file_hash(directory / name) == zip_hash, "ZIP SHA-256 mismatch")
+    name = f"FlickD-Rust-{version}-win-x64.exe"
+    require({p.name for p in directory.iterdir()} == {name, name + ".sha256", "evidence"},
+            "Release directory must contain exactly the versioned EXE, its checksum and evidence/")
+    exe_hash = sidecar(directory / (name + ".sha256"), name)
+    exe = directory / name
+    require(stat.S_ISREG(ordinary(exe)), "Expected a regular EXE file")
+    with exe.open("rb") as stream:
+        require(0 < os.fstat(stream.fileno()).st_size <= MAX_PAYLOAD, "EXE exceeds the updater size limit or is empty")
+        binary = stream.read(MAX_PAYLOAD + 1)
+    require(0 < len(binary) <= MAX_PAYLOAD, "Unexpected EXE size")
+    require(hashlib.sha256(binary).hexdigest() == exe_hash, "EXE SHA-256 mismatch")
     evidence = directory / "evidence"
     require(stat.S_ISDIR(ordinary(evidence)), "Expected evidence directory")
     meta, manifest_hash, source = read_evidence(evidence)
-    expected = {"schemaVersion": 1, "version": version, "target": TARGET, "zipSha256": zip_hash,
+    reviewed = json.loads((evidence / "source" / REVIEWED).read_bytes())
+    require(isinstance(reviewed, dict) and reviewed.get("schema") == 1 and isinstance(reviewed.get("packages"), dict),
+            "Invalid frozen notice review rules")
+    expected = {"schemaVersion": 2, "version": version, "target": TARGET,
                 "exeSha256": exe_hash, "sourceManifestSha256": manifest_hash}
     for key, value in expected.items():
         require(meta.get(key) == value, f"Build evidence mismatch: {key}")
-    with zipfile.ZipFile(directory / name) as archive:
-        binary, entries = read_zip(archive, source, exe_hash)
-    report = verify_pe(binary, version)
-    return {"zip": name, "zip_sha256": zip_hash, "exe_sha256": exe_hash,
-            "zip_entries_crc_checked": entries, "evidence_inputs_sha256_checked": len(source), "pe": report}
+    report = verify_pe(binary, version, source, meta, reviewed["packages"])
+    return {"exe": name, "exe_sha256": exe_hash, "evidence_inputs_sha256_checked": len(source), "pe": report}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="one local versioned release directory")
-    parser.add_argument("--version", required=True, help="expected product version, e.g. 3.0.0-rc.1")
+    parser.add_argument("--version", required=True, help="expected single-EXE product version, e.g. 3.0.1")
     args = parser.parse_args()
-    if not re.fullmatch(r"3\.0\.0(?:-(?:beta|rc)\.[1-9][0-9]*)?", args.version):
-        parser.error("expected 3.0.0, 3.0.0-beta.N or 3.0.0-rc.N")
+    if not re.fullmatch(SINGLE_EXE_VERSION, args.version):
+        parser.error("expected 3.0.1 or a later 3.x single-EXE version; use the frozen verifier for 3.0.0")
     try:
         print(json.dumps(verify(args.directory, args.version), indent=2))
-    except (OSError, ValueError, RuntimeError, struct.error, zipfile.BadZipFile, ET.ParseError) as error:
+    except (OSError, ValueError, RuntimeError, struct.error, zlib.error, ET.ParseError) as error:
         print(f"Release verification failed: {error}", file=sys.stderr)
         return 1
     return 0

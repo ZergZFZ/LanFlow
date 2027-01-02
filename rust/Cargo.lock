@@ -1725,10 +1725,11 @@ dependencies = [
 
 [[package]]
 name = "flickd-preview"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "async-channel 2.5.0",
  "embed-resource",
+ "flate2",
  "gpui",
  "gpui-component",
  "image",
@@ -1736,6 +1737,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "windows 0.61.3",
  "windows-sys 0.59.0",

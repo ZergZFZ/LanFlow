@@ -1,8 +1,8 @@
 1 ICON "flickd-application.ico"
 
 1 VERSIONINFO
-FILEVERSION 3,0,0,0
-PRODUCTVERSION 3,0,0,0
+FILEVERSION FLICKD_PE_VERSION
+PRODUCTVERSION FLICKD_PE_VERSION
 FILEOS 0x00040004L
 FILETYPE 0x00000001L
 BEGIN
@@ -10,8 +10,8 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "FlickD\0"
-            VALUE "FileVersion", "3.0.0.0\0"
+            VALUE "FileDescription", FLICKD_FILE_DESCRIPTION
+            VALUE "FileVersion", FLICKD_FILE_VERSION
             VALUE "OriginalFilename", "FlickD.exe\0"
             VALUE "ProductName", "FlickD\0"
             VALUE "ProductVersion", FLICKD_PRODUCT_VERSION

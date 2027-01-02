@@ -259,6 +259,7 @@ impl Launcher {
                 }
             }
         }
+        Self::smoke_about(&view, &mut dialog).await;
         view.update_in(&mut dialog, |app,win,cx| {
             let s = app.settings.as_mut().unwrap();
             assert_eq!((s.preview_opacity(cx), s.preview_layout(cx).1), (94,63));
@@ -268,7 +269,7 @@ impl Launcher {
             s.smoke_solid_preview(!app.dark);
             app.preview_material(cx);
         }).unwrap();
-        for page in [3, 0, 1, 4, 2] {
+        for page in [3, 0, 1, 4, 5, 2] {
             view.update_in(&mut dialog, |app, win, cx| {
                 app.settings.as_mut().unwrap().smoke_page(page, win);
                 assert!(!app.glass_active);
@@ -303,7 +304,7 @@ impl Launcher {
             assert_eq!(app.glass_active, original.1);
             assert!(main_enabled(win));
             assert!(app.input.read(cx).focus_handle(cx).is_focused(win));
-            eprintln!("settings smoke ok: five consistent tabs, OCR resume, cancel, owner focus and material restored");
+            eprintln!("settings smoke ok: six consistent tabs, OCR resume, cancel, owner focus and material restored");
         }).unwrap();
         sidebar_smoke::assert_cancelled(&view, cx, &batch);
         let mut theme_dialog = settings(&view, cx).await;
